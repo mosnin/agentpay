@@ -175,6 +175,74 @@ export async function checkEscrowConfig(publicClient, escrow, { asset, sink = ZE
   return problems;
 }
 
+// ---------------------------------------------------------------------------
+// Registry and panel section (U3).
+// BondRegistry(asset, escrow, panel, relay, minVerifierStake, minProviderStake, maxVerifiers)
+// VerifierPanel(registry, escrow, ledger, minPool, drawTimeout)
+// ---------------------------------------------------------------------------
+
+/** BondRegistry caps the active verifier list (draw gas bound). */
+export const MAX_VERIFIERS_CAP = 128n;
+
+/** Throws on registry or panel parameters the contracts would reject. */
+export function validateVerificationParams(params) {
+  const p = { ...DEFAULT_PARAMS, ...(params || {}) };
+  const big = (k) => BigInt(p[k]);
+  const problems = [];
+  if (big("maxVerifiers") < 1n || big("maxVerifiers") > MAX_VERIFIERS_CAP)
+    problems.push(`maxVerifiers must be in [1, ${MAX_VERIFIERS_CAP}], got ${p.maxVerifiers}`);
+  if (big("minVerifierStake") <= 0n) problems.push("minVerifierStake must be > 0");
+  if (big("minProviderStake") < 0n) problems.push("minProviderStake must be >= 0");
+  if (big("minPool") < 1n) problems.push("minPool must be >= 1");
+  if (big("minPool") > big("maxVerifiers")) problems.push("minPool must be <= maxVerifiers, or no round could ever draw");
+  if (big("drawTimeout") <= 0n || big("drawTimeout") >= 2n ** 64n) problems.push("drawTimeout must fit in uint64 and be > 0");
+  if (problems.length) throw new Error(`deploy.mjs: bad verification params:\n  ${problems.join("\n  ")}`);
+  return p;
+}
+
+const VERIFICATION_ABI = parseAbi([
+  "function asset() view returns (address)",
+  "function relay() view returns (address)",
+  "function minVerifierStake() view returns (uint256)",
+  "function minProviderStake() view returns (uint256)",
+  "function maxVerifiers() view returns (uint256)",
+  "function minPool() view returns (uint256)",
+  "function drawTimeout() view returns (uint64)",
+]);
+
+/**
+ * Read the registry and panel configuration getters and return mismatches
+ * against the requested deployment (empty when everything matches).
+ * @param {*} publicClient
+ * @param {{ registry: string, panel: string }} addrs
+ * @param {{ asset?: string, relay?: string, params?: object }} expected
+ */
+export async function checkVerificationConfig(publicClient, addrs, { asset = ZERO, relay = ZERO, params } = {}) {
+  const p = { ...DEFAULT_PARAMS, ...(params || {}) };
+  const want = [
+    ["registry", "asset", getAddress(asset)],
+    ["registry", "relay", getAddress(relay)],
+    ["registry", "minVerifierStake", BigInt(p.minVerifierStake)],
+    ["registry", "minProviderStake", BigInt(p.minProviderStake)],
+    ["registry", "maxVerifiers", BigInt(p.maxVerifiers)],
+    ["panel", "minPool", BigInt(p.minPool)],
+    ["panel", "drawTimeout", BigInt(p.drawTimeout)],
+  ];
+  const problems = [];
+  for (const [holder, fn, expected] of want) {
+    let got;
+    try {
+      got = await publicClient.readContract({ address: addrs[holder], abi: VERIFICATION_ABI, functionName: fn });
+    } catch (e) {
+      problems.push(`${holder}.${fn}() unreadable: ${e.shortMessage || e.message}`);
+      continue;
+    }
+    const same = typeof expected === "string" ? getAddress(got) === expected : BigInt(got) === expected;
+    if (!same) problems.push(`${holder}.${fn}() is ${got}, expected ${expected}`);
+  }
+  return problems;
+}
+
 /**
  * Deploy and wire the protocol.
  * @param {{
@@ -195,6 +263,7 @@ export async function deployProtocol(opts) {
   const grants = !!opts.grants;
   const params = { ...DEFAULT_PARAMS, ...(opts.params || {}) };
   const artifacts = opts.artifacts ?? fileArtifacts();
+  validateVerificationParams(params);
 
   if ((sink || grants) && asset !== ZERO) throw new Error("deploy.mjs: RelaySink and HiringGrants require the native ETH asset");
   if (sink && (relay === ZERO || inference === ZERO)) throw new Error("deploy.mjs: --sink needs --relay and --inference");
@@ -253,8 +322,20 @@ export async function deployProtocol(opts) {
     .map(([k, a]) => `${k} deployed at ${a}, predicted ${plan[k]}`);
   if (drift.length) throw new Error(`deploy.mjs: nonce drift, wiring would be wrong:\n  ${drift.join("\n  ")}`);
   await assertWiring(publicClient, deployed);
-  const escrowProblems = await checkEscrowConfig(publicClient, deployed.escrow, { asset, sink: deployed.sink, params });
-  if (escrowProblems.length) throw new Error(`deploy.mjs: escrow config mismatch:\n  ${escrowProblems.join("\n  ")}`);
+  // Config checks run against every real contract. A test that swaps a mock
+  // into a slot through `artifacts` (for example MockEscrowCaller in the escrow
+  // slot) skips only the checks whose getters that mock does not have.
+  const hasFn = (name, fn) => (loaded[name].abi || []).some((x) => x.type === "function" && x.name === fn);
+  const skippedChecks = [];
+  if (hasFn("BondRegistry", "minVerifierStake") && hasFn("VerifierPanel", "minPool")) {
+    const configProblems = await checkVerificationConfig(publicClient, deployed, { asset, relay, params });
+    if (configProblems.length)
+      throw new Error(`deploy.mjs: registry/panel config mismatch:\n  ${configProblems.join("\n  ")}`);
+  } else skippedChecks.push("registry/panel config (mock artifact)");
+  if (hasFn("PassEscrow", "capMultiplier")) {
+    const escrowProblems = await checkEscrowConfig(publicClient, deployed.escrow, { asset, sink: deployed.sink, params });
+    if (escrowProblems.length) throw new Error(`deploy.mjs: escrow config mismatch:\n  ${escrowProblems.join("\n  ")}`);
+  } else skippedChecks.push("escrow config (mock artifact)");
 
   const codeHashes = {};
   for (const [k, a] of Object.entries(deployed)) codeHashes[k] = keccak256(await publicClient.getCode({ address: a }));
@@ -288,7 +369,7 @@ export async function deployProtocol(opts) {
     unaudited: true,
     deployed: true,
   };
-  return { addresses: deployed, plan, network, receipts };
+  return { addresses: deployed, plan, network, receipts, skippedChecks };
 }
 
 /** Write protocol/deployments/<chainId>.json (or `file`). */
