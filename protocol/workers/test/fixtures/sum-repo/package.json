@@ -1,0 +1,9 @@
+{
+  "name": "sum-repo",
+  "private": true,
+  "type": "module",
+  "description": "PassPay test fixture: a buggy sum and its failing test. The test suite materializes a git repo from these files.",
+  "scripts": {
+    "test": "node --test --test-reporter=tap test/sum.test.mjs"
+  }
+}

@@ -55,3 +55,5 @@ playwright-report/
 /protocol/dapp/dist
 /protocol/release
 /protocol/deployments/31337.json
+# PassPay CLI and worker local state (buyer secrets, journals); never commit
+/.passpay
