@@ -22,6 +22,26 @@
       "unit": "U5",
       "note": "ReleaseProvider admission pattern (stateless allowlist, loopback-or-HTTPS rule, chainId plus anchor block hash plus code hash pin, admission cache, cool-down) rewritten as a viem transport; scanLogs is new",
       "sourceSha256": "18c0d096bd165369baaed7148cab9b0bf6628e4abe7188118794b9c8d46dcb6a"
+    },
+    {
+      "path": "protocol/dapp/src/lib/origin.mjs",
+      "source": "src/release-origin.js",
+      "commit": "301038f",
+      "sha256": "bf3832bb54e42cd3779a3639dac2d6a6a1c64e3b2c60fc09bcd5cb07c24083da",
+      "mode": "verbatim body with provenance header",
+      "unit": "U7",
+      "note": "the bytes after the 6 line provenance header are identical to the source file; used to refuse wallet use on shared gateway path origins",
+      "sourceSha256": "560dfcddc2b688a4ed49fa4e2e4ce1d8ac13f51e5e0b51109ffd46551c25bb02"
+    },
+    {
+      "path": "protocol/scripts/package-dapp.mjs",
+      "source": "scripts/package-site.mjs",
+      "commit": "301038f",
+      "sha256": "cae78743eecaedb91ba4ec0104be4c7dfc7e39d3ad77e6bb6ec87843f421f939",
+      "mode": "adapted",
+      "unit": "U7",
+      "note": "simplified: sha256 manifest of the build, check-dist rerun, CAR packing only when ipfs-car is importable (verified by unpack and byte compare), otherwise an exact skip message and no cid",
+      "sourceSha256": "8afcb785aa237fb8952b0692212bae44aa60dde5bbd3cc777e67f0c0f980d700"
     }
   ]
 }
