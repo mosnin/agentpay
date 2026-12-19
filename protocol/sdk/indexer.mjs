@@ -97,7 +97,9 @@ export function foldState(events) {
         const s = subs[String(a.subId)];
         if (s) {
           const passed = a.overturned ? !PASSISH(s.verdict) : PASSISH(s.verdict);
-          s.status = passed ? "Passed" : "Failed";
+          // The escrow emits FailFinal before AppealTallied on a final FAIL,
+          // so a submission already marked FailedFinal keeps that status.
+          if (s.status !== "FailedFinal") s.status = passed ? "Passed" : "FailedFinal";
           s.final = true;
           s.appealOutcome = Number(a.outcome);
         }

@@ -66,7 +66,7 @@ Reserved ports: legacy escrow.mjs 18546, toolchain 18547, escrow 18548, verifica
 
 ### Deployment
 
-`protocol/scripts/deploy.mjs` exports `planDeployment`, `deployProtocol`, `checkWiring`, `assertWiring` and `writeDeployment`, and has a CLI:
+`protocol/scripts/deploy.mjs` exports `planDeployment`, `deployProtocol`, `checkWiring`, `assertWiring`, `checkVerificationConfig`, `checkEscrowConfig`, `validateVerificationParams` and `writeDeployment`, and has a CLI:
 
 ```sh
 node protocol/scripts/deploy.mjs --rpc http://127.0.0.1:8545 [--asset 0x...] [--relay 0x... --inference 0x... --sink] [--grants] [--param minPool=5]
@@ -150,3 +150,10 @@ The verification layer (BondRegistry, VerifierPanel) is UNAUDITED and tested on 
    - "observed N of eligible M": M is the subject's submissions (or jobs, or rounds) inside the window; N is the number that contribute to at least one metric after the self-operator drop and the dedup.
    - The funding heuristic is exposed as `fundingFlags` (and `opts.fundings`); it only labels and never changes a score.
 8. **v1 parity is a full port.** `trust.mjs` exports `trustReportV1`, a line-for-line port of `lib/trust/model.ts`. The fixtures hold 45 cases (the scenarios from `lib/__tests__/trust-model.test.ts` plus 30 seeded random cases) and the test compares the entire report, not only the score and confidence.
+
+### Integration (U2 + U3 + U5 merge)
+
+UNAUDITED / TESTNET ONLY. `protocol/test/deploy.test.mjs` deploys the four real core contracts through `deployProtocol` (no mocks) and runs a full job on them: baseline FAIL, a drawn committee votes PASS on a submission, the challenge window elapses, the provider claims with K, and everyone withdraws until the escrow holds nothing. Votes use the SDK `commitHash`, the key commitment uses the SDK `keyCommit`, and the SDK indexer folds the logs into the same job and submission state the escrow reports. It uses an OS-assigned anvil port unless `PASSPAY_TEST_PORT_DEPLOY` is set.
+
+1. **Config checks and mock slots.** `deployProtocol` runs `checkWiring`, `checkVerificationConfig` and `checkEscrowConfig` after every deploy. A check is skipped only when the artifact in that slot lacks the getters it reads, which happens only when a test swaps in a mock through `artifacts` (the U3 suite puts MockEscrowCaller in the escrow slot). The skipped checks are listed in the returned `skippedChecks`; for the real contracts the list is empty and the integration test asserts that.
+2. **Indexer fold after a failed appeal.** PassEscrow emits `FailFinal` before `AppealTallied` in `tallyAppeal`. `foldState` used to overwrite the `FailedFinal` status with `Failed` when it saw `AppealTallied`. It now keeps `FailedFinal`, and a definite appeal result that is not a pass also maps to `FailedFinal`, which matches the escrow (every non-pass after an appeal is terminal).
