@@ -22,6 +22,24 @@
       "unit": "U5",
       "note": "ReleaseProvider admission pattern (stateless allowlist, loopback-or-HTTPS rule, chainId plus anchor block hash plus code hash pin, admission cache, cool-down) rewritten as a viem transport; scanLogs is new",
       "sourceSha256": "18c0d096bd165369baaed7148cab9b0bf6628e4abe7188118794b9c8d46dcb6a"
+    },
+    {
+      "path": "protocol/contracts/vendor/Relay.sol",
+      "source": "contracts/Relay.sol",
+      "commit": "301038f",
+      "sha256": "b02ceee175abf0748399035d1d0def8941286640c5c53ccf15498591fab64057",
+      "mode": "verbatim",
+      "unit": "U4",
+      "note": "Relay, RunwaySkill, PoolSkill, TestDollar, ISkill and IPair; byte-identical, never edited"
+    },
+    {
+      "path": "protocol/contracts/vendor/AgentInference.sol",
+      "source": "contracts/AgentInference.sol",
+      "commit": "301038f",
+      "sha256": "8e7e44c93111a6d670556e2ea502d56ae0e1a4b5e512db533c5f8dbce38c9c99",
+      "mode": "verbatim",
+      "unit": "U4",
+      "note": "imports ./Relay.sol, which resolves to the vendored copy; byte-identical, never edited"
     }
   ]
 }

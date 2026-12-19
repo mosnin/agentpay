@@ -243,6 +243,41 @@ export async function checkVerificationConfig(publicClient, addrs, { asset = ZER
   return problems;
 }
 
+// ---------------------------------------------------------------------------
+// Relay section (U4): RelaySink(relay, inference) and HiringGrants(escrow, relay).
+// ---------------------------------------------------------------------------
+const RELAY_CONFIG_ABI = parseAbi([
+  "function relay() view returns (address)",
+  "function inference() view returns (address)",
+  "function escrow() view returns (address)",
+]);
+
+/**
+ * Read the RelaySink and HiringGrants getters and return mismatches against
+ * the intended wiring (empty when correct). Slots that were not deployed are
+ * not checked.
+ * @param {*} publicClient
+ * @param {{ sink?: string, grants?: string, escrow: string }} addrs
+ * @param {{ relay: string, inference?: string }} want
+ */
+export async function checkRelayConfig(publicClient, addrs, { relay, inference = ZERO }) {
+  const want = [];
+  if (addrs.sink) want.push(["sink", "relay", relay], ["sink", "inference", inference]);
+  if (addrs.grants) want.push(["grants", "escrow", addrs.escrow], ["grants", "relay", relay]);
+  const problems = [];
+  for (const [holder, fn, expected] of want) {
+    let got;
+    try {
+      got = await publicClient.readContract({ address: addrs[holder], abi: RELAY_CONFIG_ABI, functionName: fn });
+    } catch (e) {
+      problems.push(`${holder}.${fn}() unreadable: ${e.shortMessage || e.message}`);
+      continue;
+    }
+    if (getAddress(got) !== getAddress(expected)) problems.push(`${holder}.${fn}() is ${got}, expected ${expected}`);
+  }
+  return problems;
+}
+
 /**
  * Deploy and wire the protocol.
  * @param {{
@@ -336,6 +371,10 @@ export async function deployProtocol(opts) {
     const escrowProblems = await checkEscrowConfig(publicClient, deployed.escrow, { asset, sink: deployed.sink, params });
     if (escrowProblems.length) throw new Error(`deploy.mjs: escrow config mismatch:\n  ${escrowProblems.join("\n  ")}`);
   } else skippedChecks.push("escrow config (mock artifact)");
+  if (sink || grants) {
+    const relayProblems = await checkRelayConfig(publicClient, deployed, { relay, inference });
+    if (relayProblems.length) throw new Error(`deploy.mjs: relay config mismatch:\n  ${relayProblems.join("\n  ")}`);
+  }
 
   const codeHashes = {};
   for (const [k, a] of Object.entries(deployed)) codeHashes[k] = keccak256(await publicClient.getCode({ address: a }));
