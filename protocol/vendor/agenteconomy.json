@@ -2,5 +2,26 @@
   "description": "Provenance manifest for files copied (vendored) from the agenteconomy repository into protocol/. Vendored files are byte-identical copies or carry a provenance header when adapted. Each entry: path (in this repo), source (path in agenteconomy), commit, sha256 (of the file in this repo), mode (verbatim or adapted).",
   "repository": "agenteconomy",
   "commit": "301038f",
-  "files": []
+  "files": [
+    {
+      "path": "protocol/sdk/cid.mjs",
+      "source": "src/cid.js",
+      "commit": "301038f",
+      "sha256": "3cf3d3e131a38aee1d8b7f364e562ec15fb2a2013d9a2aee9a9e1d0ac5807812",
+      "mode": "adapted",
+      "unit": "U5",
+      "note": "rawCID and rawBlockDigest rewritten on @noble/hashes and viem; content CID and verification added",
+      "sourceSha256": "e8fd454618ee3ed55ebf2b2a4cfc559a444ca3198afe8e4eb7232b6f6b1db388"
+    },
+    {
+      "path": "protocol/sdk/events.mjs",
+      "source": "src/chain-transport.js",
+      "commit": "301038f",
+      "sha256": "c9d273549a1a07d3ed264df6bd0ca6512ad163633a18aa1afa3ccf6a753e92d0",
+      "mode": "adapted",
+      "unit": "U5",
+      "note": "ReleaseProvider admission pattern (stateless allowlist, loopback-or-HTTPS rule, chainId plus anchor block hash plus code hash pin, admission cache, cool-down) rewritten as a viem transport; scanLogs is new",
+      "sourceSha256": "18c0d096bd165369baaed7148cab9b0bf6628e4abe7188118794b9c8d46dcb6a"
+    }
+  ]
 }
