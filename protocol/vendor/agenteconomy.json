@@ -22,6 +22,16 @@
       "unit": "U5",
       "note": "ReleaseProvider admission pattern (stateless allowlist, loopback-or-HTTPS rule, chainId plus anchor block hash plus code hash pin, admission cache, cool-down) rewritten as a viem transport; scanLogs is new",
       "sourceSha256": "18c0d096bd165369baaed7148cab9b0bf6628e4abe7188118794b9c8d46dcb6a"
+    },
+    {
+      "path": "protocol/workers/lib/journal.mjs",
+      "source": "runtime/journal.mjs",
+      "commit": "301038f",
+      "sha256": "b280d8e2c50ad080e4344b26b7bc06ea6b1500acb8b4a20c6db1496dae90e0dd",
+      "mode": "adapted",
+      "unit": "U6",
+      "note": "readRecord and recordOnce (atomic link plus fsync); records wrapped as {key, value, at} with a key check on read, bigint replacer, Journal class for the PassPay key layout",
+      "sourceSha256": "b52b7260223cc847264bafcefea00a060a6a27353b2ad19ec7db1abc2e60f220"
     }
   ]
 }

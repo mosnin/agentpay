@@ -1,0 +1,68 @@
+# PassPay reference workers. UNAUDITED. TESTNET / LOCAL ANVIL ONLY.
+# Adapted from examples/reference-agent/compose.yaml: read-only root, all
+# capabilities dropped, no-new-privileges, pid and memory limits.
+# The workers refuse any chain other than local anvil (31337) in this phase.
+# Keys come from the environment (an .env file you keep out of git) and are
+# read by the workers only through --key-env.
+# NOTE: the verifier below uses runner-local, which is TEST ONLY (no network
+# isolation). A production verifier must use `--runner docker` with access to
+# a Docker daemon (or a gVisor or TEE sandbox), which this file does not grant.
+x-worker: &worker
+  build:
+    context: ../..
+    dockerfile: protocol/workers/Dockerfile
+  restart: unless-stopped
+  stop_grace_period: 60s
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  pids_limit: 256
+  mem_limit: 2g
+  tmpfs: [/tmp]
+  volumes:
+    - ./network.json:/config/network.json:ro
+    - passpay-store:/data/store
+    - passpay-journal:/data/journal
+
+services:
+  keeper:
+    <<: *worker
+    environment:
+      KEEPER_KEY: ${KEEPER_KEY:?Set a dedicated keeper key}
+    command: ["protocol/workers/keeper.mjs", "--network", "/config/network.json", "--key-env", "KEEPER_KEY"]
+
+  verifier:
+    <<: *worker
+    environment:
+      VERIFIER_KEY: ${VERIFIER_KEY:?Set a dedicated verifier key}
+    command:
+      - protocol/workers/verifier.mjs
+      - --network
+      - /config/network.json
+      - --key-env
+      - VERIFIER_KEY
+      - --store
+      - /data/store
+      - --journal
+      - /data/journal/verifier
+
+  provider:
+    <<: *worker
+    environment:
+      PROVIDER_KEY: ${PROVIDER_KEY:?Set a dedicated provider key}
+    command:
+      - protocol/workers/provider.mjs
+      - --network
+      - /config/network.json
+      - --key-env
+      - PROVIDER_KEY
+      - --store
+      - /data/store
+      - --journal
+      - /data/journal/provider
+      - --fixture-patch
+      - correct
+
+volumes:
+  passpay-store:
+  passpay-journal:
