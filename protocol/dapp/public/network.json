@@ -1,0 +1,42 @@
+{
+  "version": "passpay-network/v1",
+  "unaudited": true,
+  "note": "UNAUDITED. TESTNET / LOCAL ANVIL ONLY. Nothing has been deployed to a public network. The anvil profile is filled from protocol/deployments/31337.json at build time when that file exists.",
+  "default": "anvil",
+  "profiles": {
+    "anvil": {
+      "chainId": 31337,
+      "name": "anvil",
+      "label": "Local Anvil",
+      "rpc": "http://127.0.0.1:8545",
+      "rpcBackups": [],
+      "contracts": { "escrow": "", "registry": "", "panel": "", "ledger": "", "sink": "", "grants": "" },
+      "codeHashes": {},
+      "deploymentBlock": 0,
+      "deploymentBlockHash": "",
+      "asset": { "address": "0x0000000000000000000000000000000000000000", "symbol": "ETH", "decimals": 18 },
+      "ipfsGateways": ["http://127.0.0.1:8080"],
+      "feeUnit": "1000000000000000",
+      "rewardUnit": "10000000000000000",
+      "unaudited": true,
+      "deployed": false
+    },
+    "base-sepolia": {
+      "chainId": 84532,
+      "name": "base-sepolia",
+      "label": "Base Sepolia (not deployed)",
+      "rpc": "https://sepolia.base.org",
+      "rpcBackups": [],
+      "contracts": { "escrow": "", "registry": "", "panel": "", "ledger": "", "sink": "", "grants": "" },
+      "codeHashes": {},
+      "deploymentBlock": 0,
+      "deploymentBlockHash": "",
+      "asset": { "address": "0x0000000000000000000000000000000000000000", "symbol": "ETH", "decimals": 18 },
+      "ipfsGateways": ["https://dweb.link", "https://w3s.link"],
+      "feeUnit": "1000000000000000",
+      "rewardUnit": "10000000000000000",
+      "unaudited": true,
+      "deployed": false
+    }
+  }
+}

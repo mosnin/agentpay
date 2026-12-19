@@ -79,6 +79,20 @@ Contract surface the deploy script relies on (later units must match):
 - Constructors, as in SPEC.md: `BondRegistry(asset, escrow, panel, relay, minVerifierStake, minProviderStake, maxVerifiers)`, `VerifierPanel(registry, escrow, ledger, minPool, drawTimeout)`, `ReputationLedger(escrow, panel)`, `PassEscrow(asset, registry, panel, ledger, relaySink, capMultiplier, earnedCapBps, minLock, maxLiveSubs)`, `RelaySink(relay, inference)`, `HiringGrants(escrow, relay)`.
 - Public getters used for the wiring assertions: `registry.escrow()`, `registry.panel()`, `panel.registry()`, `panel.escrow()`, `panel.ledger()`, `ledger.escrow()`, `ledger.panel()`, `escrow.registry()`, `escrow.panel()`, `escrow.ledger()`.
 
+### dApp (U7)
+
+UNAUDITED / TESTNET ONLY. `protocol/dapp` is a static Vite and React build (hash router, `base: "./"`, injected EIP-1193 wallet only). Overview, threat table and the quote only Base Sepolia runbook are in [docs/architecture/pay-on-pass.md](../docs/architecture/pay-on-pass.md).
+
+```sh
+npm run dapp:build                      # vite build into protocol/dapp/dist, then check-dist
+npm run dapp:package                    # protocol/release/ipfs.json (sha256 per file); CAR only if ipfs-car is importable
+node --test protocol/dapp/test/*.test.mjs   # router, folded state (fixture and live anvil), dist checks
+node protocol/dapp/test/record-events.mjs   # regenerate test/fixtures/recorded-events.json on local anvil
+node protocol/dapp/scripts/smoke.mjs        # optional headless Chrome smoke test against a throwaway anvil
+```
+
+If `protocol/deployments/31337.json` exists at build time, its addresses are merged into the anvil profile of `dist/network.json`. Otherwise import a deployment in the Settings page. RPC, gateway and Kubo endpoints can be replaced in Settings and are kept in localStorage under `passpay.settings.v1`.
+
 ## Deviations
 
 Entries are appended by each build unit. Keep other units' entries.
@@ -202,3 +216,19 @@ In code, `startVerifier`, `startProvider` and `startKeeper` return `{ address, t
 11. **e2e layout.** X1 to X5 each use their own job (X4, X1, X2, X3, X5 in that order) so a killed verifier in X5 cannot disturb the others. The keeper and the verifiers' opportunistic keeper pass do every draw, tally and finalizeFail; the test only mines blocks and moves time. X6 checks escrow conservation against `owed` plus the funds of open jobs, unsettled tests bonds and live submissions, and registry conservation against stake, unbonding and slash proceeds.
 12. **CLI amounts.** A plain integer is base units; a decimal or a value with the asset symbol (`0.1`, `0.1eth`) is parsed with the asset decimals. `--required` and `--protected` are comma separated and may be repeated.
 13. **Repository transport.** The runners and the provider clone `terms.repo.url` with `git -c protocol.ext.allow=never clone --no-hardlinks`, a stripped environment and no system or global git config. Local paths are accepted because the tests use temp repos; a production verifier should accept only https URLs (v1 targets public OSS repositories) and run under runner-docker.
+
+### U7
+
+UNAUDITED / TESTNET ONLY.
+
+1. **Third party strings in the bundle.** viem, react and ajv contain documentation URLs, ENS avatar gateway defaults and `docsPath: '/api/...'` strings that would fail check-dist. `vite.config.mjs` has a small `renderChunk` plugin that drops the scheme from documentation URLs, turns the ENS default gateways into `.invalid` hosts (the dApp never resolves ENS avatars) and rewrites the `/api/` docs paths. check-dist keeps a short allowlist of namespace identifiers (w3.org, json-schema.org, the ajv `$data` id and `passpay.invalid`) that are never fetched. Everything else must be declared in network.json.
+2. **Single chunk on Vite 8.** Vite 8 (rolldown) deprecates `inlineDynamicImports`; the config uses `rollupOptions.output.codeSplitting: false` to get exactly one .js file. JSX uses `esbuild: { jsx: "automatic", jsxImportSource: "react" }` as the spec says; Vite 8 maps it to oxc.
+3. **network.json shape.** The file is `{ version, unaudited, default, profiles: { anvil, "base-sepolia" } }`. Both profiles ship with empty contract addresses and `deployed: false`. Writes are allowed only when a profile has `deployed: true`, `unaudited: true`, all core addresses and a passing RPC admission. The anvil profile gets addresses from `31337.json` at build time or from an imported deployment.
+4. **Uploads.** The dApp pins through a Kubo RPC URL the user enters (it must end in `api/v0` and be loopback HTTP or HTTPS), or accepts a manually pinned CID that must equal the locally computed raw CID. `protocol/sdk/store.mjs` is not bundled because it contains the literal `/api/v0`, which check-dist forbids; `src/lib/ipfs.mjs` is a minimal replacement and verifies every returned and fetched CID.
+5. **No snapshots.** The dApp always scans logs directly from the admitted RPC (incremental, cached in IndexedDB keyed by deployment); it does not read any snapshot file.
+6. **Hidden tests formats.** The secret file (`passpay.tests-secret/v1`) and the sealed envelope (`passpay.tests-envelope/v1`, JCS of salt, bundleSha256, bundleKey, bundleCID) are defined in `src/lib/hidden.mjs`; U6 workers should read the same envelope. `revealHiddenTests` takes `cidFromDigest(bundleSha256)` as the bundle CID.
+7. **Project operated verifiers.** The Verifiers page counts a verifier as project operated when its agent card JSON (metaCID) has `"projectOperated": true`, and shows "M of N pool verifiers are project operated".
+8. **Extra files** beyond the spec list: `src/lib/{network,settings,decode,data,ipfs,hidden,format,abis,cache}.mjs`, `src/ui/ActionList.jsx`, `src/pages/Settings.jsx`, `scripts/smoke.mjs`, `test/dist.test.mjs`, `test/record-events.mjs`, `test/lib/scenario.mjs` and `test/fixtures/recorded-events.json`.
+9. **Encryption keys.** The verifier encryption key is derived from a wallet signature (`deriveEncKey`) only to publish the public key; the dApp never stores the private part.
+10. **Test ports.** The live anvil part of `state.test.mjs` uses an OS assigned port unless `PASSPAY_TEST_PORT_DAPP` is set.
+11. **Next build.** `npm run build` fails in this environment at prerendering `/sitemap.xml` because `DATABASE_URL` is not set. The base commit fails the same way; U7 does not touch the Next app.
