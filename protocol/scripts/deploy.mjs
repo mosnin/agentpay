@@ -138,6 +138,43 @@ export async function assertWiring(publicClient, addrs) {
   if (problems.length) throw new Error(`deploy.mjs: wiring mismatch:\n  ${problems.join("\n  ")}`);
 }
 
+// U2: escrow and ledger configuration checks (beyond the address wiring).
+const ESCROW_CONFIG_ABI = parseAbi([
+  "function asset() view returns (address)",
+  "function relaySink() view returns (address)",
+  "function capMultiplier() view returns (uint256)",
+  "function earnedCapBps() view returns (uint256)",
+  "function minLock() view returns (uint256)",
+  "function maxLiveSubs() view returns (uint8)",
+]);
+
+/**
+ * Read the PassEscrow immutables and return mismatches against the intended
+ * configuration (empty when correct). The ledger's two writers are covered by
+ * the WIRING edges ledger.escrow and ledger.panel.
+ * @param {*} publicClient
+ * @param {string} escrow
+ * @param {{ asset: string, sink?: string, params: typeof DEFAULT_PARAMS }} want
+ */
+export async function checkEscrowConfig(publicClient, escrow, { asset, sink = ZERO, params }) {
+  const want = {
+    asset: getAddress(asset),
+    relaySink: getAddress(sink),
+    capMultiplier: BigInt(params.capMultiplier),
+    earnedCapBps: BigInt(params.earnedCapBps),
+    minLock: BigInt(params.minLock),
+    maxLiveSubs: BigInt(params.maxLiveSubs),
+  };
+  const problems = [];
+  for (const [fn, expected] of Object.entries(want)) {
+    let got = await publicClient.readContract({ address: escrow, abi: ESCROW_CONFIG_ABI, functionName: fn });
+    if (typeof expected === "string") got = getAddress(got);
+    else got = BigInt(got);
+    if (got !== expected) problems.push(`escrow.${fn}() is ${got}, expected ${expected}`);
+  }
+  return problems;
+}
+
 /**
  * Deploy and wire the protocol.
  * @param {{
@@ -216,6 +253,8 @@ export async function deployProtocol(opts) {
     .map(([k, a]) => `${k} deployed at ${a}, predicted ${plan[k]}`);
   if (drift.length) throw new Error(`deploy.mjs: nonce drift, wiring would be wrong:\n  ${drift.join("\n  ")}`);
   await assertWiring(publicClient, deployed);
+  const escrowProblems = await checkEscrowConfig(publicClient, deployed.escrow, { asset, sink: deployed.sink, params });
+  if (escrowProblems.length) throw new Error(`deploy.mjs: escrow config mismatch:\n  ${escrowProblems.join("\n  ")}`);
 
   const codeHashes = {};
   for (const [k, a] of Object.entries(deployed)) codeHashes[k] = keccak256(await publicClient.getCode({ address: a }));
