@@ -48,3 +48,10 @@ playwright-report/
 # Local signer journals must not enter source control.
 *.budget.json
 *.budget.json.lock/
+
+# PassPay protocol build outputs (local anvil only)
+/protocol/contracts/artifacts
+/protocol/contracts/.build.lock
+/protocol/dapp/dist
+/protocol/release
+/protocol/deployments/31337.json
