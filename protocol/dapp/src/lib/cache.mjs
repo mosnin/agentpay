@@ -18,8 +18,19 @@ export function deserialize(text) {
   );
 }
 
+let persistent = true;
+
+/**
+ * Turn IndexedDB use off (page memory only). The app does this on a shared
+ * gateway origin, where any other page on the origin could write forged
+ * events into the cache.
+ */
+export function setCachePersistence(on) {
+  persistent = Boolean(on);
+}
+
 function idb() {
-  return typeof indexedDB === "undefined" ? null : indexedDB;
+  return !persistent || typeof indexedDB === "undefined" ? null : indexedDB;
 }
 
 function open() {

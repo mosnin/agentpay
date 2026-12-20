@@ -9,12 +9,22 @@
 // slash a round. draw, reanchor, abandon, commitVote and revealVote are
 // permissionless (votes are member-only).
 //
-// Draw algorithm (deterministic from the seed, gas bounded):
+// Draw inputs are fixed before the seed is known (see README Deviations,
+// "Draw snapshot"): openRound and reanchor read the registry's verifier
+// snapshot, store its hash, emit it in DrawSnapshot and set the anchor to a
+// future block. draw() takes that snapshot back as calldata, checks the hash
+// and samples from it, so stake, unbonding, registration and link changes
+// made after the anchor block is known cannot steer the committee.
+//
+// Draw algorithm (deterministic from the seed and the snapshot, gas bounded):
 //   seed   = keccak256(abi.encode(blockhash(anchor), roundId))
-//   cands  = listed verifiers (at most maxVerifiers <= 128) with
-//            freeStake >= lockPerSeat, operator not in excludeOps, and
-//            neither the address nor its operator a member of excludeRound
-//   if distinct operators among cands < max(minPool, n): NoPool
+//   cands  = snapshot verifiers (at most maxVerifiers <= 128) with
+//            freeStake >= lockPerSeat, and neither the address nor its
+//            snapshot operator in excludeOps (which holds party addresses
+//            and party operators) or among the excluded round's member
+//            addresses and member operators recorded at its draw
+//   need   = max(minPool, n), or n + max(minPool, reserve) when reserve > 0
+//   if distinct operators among cands < need: NoPool
 //   for i in 0..n-1:
 //     total = sum of weights still in play (weight = free stake)
 //     r     = uint256(keccak256(abi.encode(seed, i))) % total
@@ -51,6 +61,9 @@ contract VerifierPanel is IVerifierPanel {
         uint256 excludeRound;
         address[] members;
         bytes32[] excludeOps;
+        bytes32 snapHash; // keccak256(abi.encode(addrs, free, ops)) of the draw snapshot
+        uint8 reserve; // extra distinct operators a later appeal round will need
+        bytes32[] memberOps; // snapshot operator of each member, recorded at draw
     }
 
     struct Vote {
@@ -72,6 +85,10 @@ contract VerifierPanel is IVerifierPanel {
     // at most MAX_EXCLUDE_OPS + 2 * MAX_SEATS keys, operators at most 128.
     uint256 internal constant EXCLUDE_SET_SIZE = 128;
     uint256 internal constant SEEN_SET_SIZE = 256;
+    /// Non-reveal slashes go to this sink, which nobody can withdraw from.
+    /// Paying them to the round payer let a payer profit from inputs it
+    /// controls (unfetchable terms make honest members abstain).
+    address public constant SLASH_SINK = 0x000000000000000000000000000000000000dEaD;
 
     IBondRegistry public immutable registry;
     address public immutable escrow;
@@ -88,6 +105,9 @@ contract VerifierPanel is IVerifierPanel {
     event RoundOpened(uint256 indexed roundId, uint256 indexed subRef, uint8 n, uint8 k, uint64 anchorBlock);
     event Drawn(uint256 indexed roundId, address[] members, uint64 commitEnd, uint64 revealEnd);
     event Reanchored(uint256 indexed roundId, uint64 anchorBlock);
+    event DrawSnapshot(
+        uint256 indexed roundId, uint64 anchorBlock, address[] addrs, uint256[] free, bytes32[] ops
+    );
     event NoPool(uint256 indexed roundId);
     event VoteCommitted(uint256 indexed roundId, address indexed voter);
     event VoteRevealed(uint256 indexed roundId, address indexed voter, uint8 verdict, bytes32 resultHash);
@@ -116,6 +136,7 @@ contract VerifierPanel is IVerifierPanel {
     error BadReveal();
     error AlreadyResolved();
     error Reentrancy();
+    error BadSnapshot();
 
     modifier onlyEscrow() {
         if (msg.sender != escrow) revert NotEscrow();
@@ -152,7 +173,8 @@ contract VerifierPanel is IVerifierPanel {
         bytes32[] calldata excludeOps,
         uint256 excludeRound,
         uint32 commitWindow,
-        uint32 revealWindow
+        uint32 revealWindow,
+        uint8 reserve
     ) external onlyEscrow returns (uint256 roundId) {
         if (n == 0 || n > MAX_SEATS || k == 0 || k > n || 2 * uint256(k) <= n) revert BadParams();
         if (lockPerSeat == 0 || payer == address(0)) revert BadParams();
@@ -167,8 +189,8 @@ contract VerifierPanel is IVerifierPanel {
         r.n = n;
         r.k = k;
         r.status = PassTypes.ROUND_PENDING;
-        uint64 anchor = uint64(block.number) + DRAW_DELAY;
-        r.anchorBlock = anchor;
+        uint64 anchor = _arm(r, roundId);
+        r.reserve = reserve;
         r.createdAt = uint64(block.timestamp);
         r.commitWindow = commitWindow;
         r.revealWindow = revealWindow;
@@ -180,8 +202,8 @@ contract VerifierPanel is IVerifierPanel {
         emit ValidationRequested(roundId, subRef, requestHashOf(roundId));
     }
 
-    /// @notice Resolve a round. Non-revealers lose their full seat lock to the
-    /// round payer. Revealers outside the quorum (and every revealer on
+    /// @notice Resolve a round. Non-revealers lose their full seat lock to
+    /// SLASH_SINK. Revealers outside the quorum (and every revealer on
     /// NO_QUORUM) are unlocked. Quorum members keep their locks until release
     /// or slashMajority.
     /// @return outcome PassTypes.OUT_*
@@ -237,7 +259,6 @@ contract VerifierPanel is IVerifierPanel {
         others = new address[](len - paid);
         uint256 mi;
         uint256 oi;
-        address payer = r.payer;
 
         r.status = PassTypes.ROUND_RESOLVED;
         r.outcome = outcome;
@@ -249,7 +270,7 @@ contract VerifierPanel is IVerifierPanel {
             if (!v.revealed) {
                 others[oi++] = a;
                 v.seatLocked = 0;
-                if (seat != 0) registry.slashLocked(a, seat, payer);
+                if (seat != 0) registry.slashLocked(a, seat, SLASH_SINK);
                 ledger.recordVerifier(a, roundId, PassTypes.VREP_NON_REVEAL);
             } else if (outcome != PassTypes.OUT_NO_QUORUM && v.verdict == outcome) {
                 majority[mi++] = a;
@@ -285,27 +306,35 @@ contract VerifierPanel is IVerifierPanel {
         emit Released(roundId);
     }
 
-    /// @notice Move the full remaining lock of each quorum member to `to`
-    /// (an overturned majority). Marks the round released.
-    function slashMajority(uint256 roundId, address to) external onlyEscrow nonReentrant {
+    /// @notice An overturned majority pays at most `cap` in total to `to`,
+    /// split evenly over its quorum seats; every other lock of the round is
+    /// unlocked. Marks the round released. The escrow passes the appellant's
+    /// appeal fees as the cap, so an overturn can never pay an appellant more
+    /// than it spent (see README Deviations, "Overturn restitution").
+    function slashMajority(uint256 roundId, address to, uint256 cap) external onlyEscrow nonReentrant {
         Round storage r = _round(roundId);
         if (r.status != PassTypes.ROUND_RESOLVED) revert WrongStatus();
         if (to == address(0)) revert BadParams();
         r.status = PassTypes.ROUND_RELEASED;
         address[] memory mem = r.members;
+        uint256 count;
+        for (uint256 i; i < mem.length; ++i) {
+            if (votes[roundId][mem[i]].majority) ++count;
+        }
+        uint256 per = count == 0 ? 0 : cap / count;
         uint256 total;
         for (uint256 i; i < mem.length; ++i) {
             Vote storage v = votes[roundId][mem[i]];
             uint128 seat = v.seatLocked;
-            if (seat == 0) continue;
             v.seatLocked = 0;
-            total += seat;
+            uint256 cut;
             if (v.majority) {
-                registry.slashLocked(mem[i], seat, to);
+                cut = per < seat ? per : seat;
+                if (cut != 0) registry.slashLocked(mem[i], cut, to);
                 ledger.recordVerifier(mem[i], roundId, PassTypes.VREP_OVERTURNED);
-            } else {
-                registry.unlock(mem[i], seat);
             }
+            if (seat > cut) registry.unlock(mem[i], seat - cut);
+            total += cut;
         }
         emit MajoritySlashed(roundId, to, total);
     }
@@ -314,17 +343,22 @@ contract VerifierPanel is IVerifierPanel {
     // Permissionless draw lifecycle
     // ------------------------------------------------------------------
 
-    function draw(uint256 roundId) external nonReentrant {
+    /// @notice Draw the committee from the snapshot emitted in the round's
+    /// latest DrawSnapshot event (passed back here as calldata).
+    function draw(uint256 roundId, address[] calldata addrs, uint256[] calldata free, bytes32[] calldata ops)
+        external
+        nonReentrant
+    {
         Round storage r = _round(roundId);
         if (r.status != PassTypes.ROUND_PENDING) revert WrongStatus();
         uint256 anchor = r.anchorBlock;
         if (block.number <= anchor) revert TooEarly();
         if (block.number > anchor + BLOCKHASH_WINDOW) revert AnchorExpired();
+        if (keccak256(abi.encode(addrs, free, ops)) != r.snapHash) revert BadSnapshot();
         bytes32 seed = keccak256(abi.encode(blockhash(anchor), roundId));
 
-        (address[] memory picked, uint256 eligibleOps) = _sample(r, seed);
-        uint256 need = r.n > minPool ? r.n : minPool;
-        if (eligibleOps < need) {
+        (uint256[] memory idx, uint256 eligibleOps) = _sample(r, seed, addrs, free, ops);
+        if (eligibleOps < _need(r)) {
             r.status = PassTypes.ROUND_NO_POOL;
             emit NoPool(roundId);
             return;
@@ -336,24 +370,34 @@ contract VerifierPanel is IVerifierPanel {
         uint64 revealEnd = commitEnd + r.revealWindow;
         r.commitEnd = commitEnd;
         r.revealEnd = revealEnd;
-        for (uint256 i; i < picked.length; ++i) {
-            r.members.push(picked[i]);
-            Vote storage v = votes[roundId][picked[i]];
+        address[] memory picked = new address[](idx.length);
+        for (uint256 i; i < idx.length; ++i) {
+            address a = addrs[idx[i]];
+            picked[i] = a;
+            r.members.push(a);
+            r.memberOps.push(ops[idx[i]]);
+            // A member whose free stake shrank since the snapshot locks what
+            // it still has; its seat is kept so the draw cannot be re-rolled.
+            uint256 f = registry.freeStake(a);
+            uint128 l = f < seat ? uint128(f) : seat;
+            Vote storage v = votes[roundId][a];
             v.member = true;
-            v.seatLocked = seat;
+            v.seatLocked = l;
         }
-        for (uint256 i; i < picked.length; ++i) registry.lock(picked[i], seat);
+        for (uint256 i; i < picked.length; ++i) {
+            uint128 l = votes[roundId][picked[i]].seatLocked;
+            if (l != 0) registry.lock(picked[i], l);
+        }
         emit Drawn(roundId, picked, commitEnd, revealEnd);
     }
 
-    /// @notice Re-commit to a future block when the anchor's blockhash expired.
+    /// @notice Re-commit to a future block (with a fresh snapshot) when the
+    /// anchor's blockhash expired.
     function reanchor(uint256 roundId) external {
         Round storage r = _round(roundId);
         if (r.status != PassTypes.ROUND_PENDING) revert WrongStatus();
         if (block.number <= uint256(r.anchorBlock) + BLOCKHASH_WINDOW) revert NotExpired();
-        uint64 anchor = uint64(block.number) + DRAW_DELAY;
-        r.anchorBlock = anchor;
-        emit Reanchored(roundId, anchor);
+        emit Reanchored(roundId, _arm(r, roundId));
     }
 
     /// @notice Close a round nobody drew within drawTimeout as NO_POOL.
@@ -466,8 +510,8 @@ contract VerifierPanel is IVerifierPanel {
         return keccak256(abi.encode(blockhash(r.anchorBlock), roundId));
     }
 
-    /// @notice Run the exact draw sampler against current registry state with
-    /// an arbitrary seed. Pure function of (round exclusions, registry state,
+    /// @notice Run the exact draw sampler against the CURRENT registry state
+    /// (not the round's snapshot) with an arbitrary seed. Pure function of (round exclusions, registry state,
     /// seed); used by tests and by anyone auditing a draw.
     /// @return members the committee that seed would select (may be shorter
     ///         than n when the pool is too small)
@@ -479,9 +523,18 @@ contract VerifierPanel is IVerifierPanel {
         returns (address[] memory members, uint256 eligibleOps, bool noPool)
     {
         Round storage r = _round(roundId);
-        (members, eligibleOps) = _sample(r, seed);
-        uint256 need = r.n > minPool ? r.n : minPool;
-        noPool = eligibleOps < need;
+        (address[] memory addrs, uint256[] memory free, bytes32[] memory ops) =
+            IBondRegistrySnapshot(address(registry)).verifierSnapshot();
+        uint256[] memory idx;
+        (idx, eligibleOps) = _sample(r, seed, addrs, free, ops);
+        members = new address[](idx.length);
+        for (uint256 i; i < idx.length; ++i) members[i] = addrs[idx[i]];
+        noPool = eligibleOps < _need(r);
+    }
+
+    /// @notice Hash of the snapshot draw() must be given.
+    function snapshotHashOf(uint256 roundId) external view returns (bytes32) {
+        return _round(roundId).snapHash;
     }
 
     /// @notice ERC-8004 style request hash for a round: binds chain, escrow
@@ -500,29 +553,51 @@ contract VerifierPanel is IVerifierPanel {
         r = rounds[roundId];
     }
 
-    /// Weighted sampling without replacement with operator dedup. Returns up
-    /// to n picks and the number of distinct eligible operators.
-    function _sample(Round storage r, bytes32 seed)
-        internal
-        view
-        returns (address[] memory picked, uint256 eligibleOps)
-    {
+    function _need(Round storage r) internal view returns (uint256 need) {
+        uint256 n = r.n;
+        uint256 res = r.reserve;
+        if (res == 0) return n > minPool ? n : minPool;
+        return n + (res > minPool ? res : minPool);
+    }
+
+    /// Snapshot the registry, store its hash and set a future anchor.
+    function _arm(Round storage r, uint256 roundId) internal returns (uint64 anchor) {
         (address[] memory addrs, uint256[] memory free, bytes32[] memory ops) =
             IBondRegistrySnapshot(address(registry)).verifierSnapshot();
+        r.snapHash = keccak256(abi.encode(addrs, free, ops));
+        anchor = uint64(block.number) + DRAW_DELAY;
+        r.anchorBlock = anchor;
+        emit DrawSnapshot(roundId, anchor, addrs, free, ops);
+    }
+
+    /// Weighted sampling without replacement with operator dedup over a
+    /// snapshot. Returns up to n picked indexes into the snapshot and the
+    /// number of distinct eligible operators.
+    function _sample(
+        Round storage r,
+        bytes32 seed,
+        address[] memory addrs,
+        uint256[] memory free,
+        bytes32[] memory ops
+    ) internal view returns (uint256[] memory picked, uint256 eligibleOps) {
         uint256 m = addrs.length;
+        if (free.length != m || ops.length != m) revert BadSnapshot();
         uint256 lockPerSeat = r.lockPerSeat;
 
-        // Exclusion set (memory hash set): excludeOps plus the addresses and
-        // current operators of the excluded round's members.
+        // Exclusion set (memory hash set): excludeOps (party addresses and
+        // operators) plus the excluded round's member addresses and the
+        // operators recorded for them at its draw.
         bytes32[] memory excluded = new bytes32[](EXCLUDE_SET_SIZE);
         {
             bytes32[] memory exOps = r.excludeOps;
             for (uint256 j; j < exOps.length; ++j) _setAdd(excluded, exOps[j]);
             if (r.excludeRound != 0) {
-                address[] memory exAddrs = rounds[r.excludeRound].members;
+                Round storage x = rounds[r.excludeRound];
+                address[] memory exAddrs = x.members;
+                bytes32[] memory exMemOps = x.memberOps;
                 for (uint256 j; j < exAddrs.length; ++j) {
                     _setAdd(excluded, bytes32(uint256(uint160(exAddrs[j]))));
-                    _setAdd(excluded, registry.operatorOf(exAddrs[j]));
+                    _setAdd(excluded, exMemOps[j]);
                 }
             }
         }
@@ -534,14 +609,14 @@ contract VerifierPanel is IVerifierPanel {
         for (uint256 i; i < m; ++i) {
             if (free[i] < lockPerSeat || free[i] == 0) continue;
             bytes32 op = ops[i];
-            if (_setHas(excluded, op)) continue;
+            if (_setHas(excluded, op) || _setHas(excluded, bytes32(uint256(uint160(addrs[i]))))) continue;
             weight[i] = free[i];
             if (_setAdd(seen, op)) ++eligibleOps;
         }
 
         uint256 n = r.n;
         uint256 count = n < eligibleOps ? n : eligibleOps;
-        picked = new address[](count);
+        picked = new uint256[](count);
         uint256 total;
         for (uint256 i; i < m; ++i) total += weight[i];
         for (uint256 s; s < count; ++s) {
@@ -556,7 +631,7 @@ contract VerifierPanel is IVerifierPanel {
                 }
                 x -= w;
             }
-            picked[s] = addrs[idx];
+            picked[s] = idx;
             bytes32 op = ops[idx];
             for (uint256 i; i < m; ++i) {
                 if (weight[i] != 0 && ops[i] == op) {

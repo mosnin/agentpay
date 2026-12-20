@@ -223,10 +223,11 @@ test("indexer: buildSnapshot anchors to a block and verifySnapshot checks it aga
   const snap = await buildSnapshot({ client: node.publicClient, network, abis });
   assert.equal(snap.eventCount, expectedSeqs.length);
   assert.equal(snap.lastEvents.length, 20);
-  assert.deepEqual(await verifySnapshot(node.publicClient, snap, { network }), { ok: true });
+  assert.deepEqual(await verifySnapshot(node.publicClient, snap, { network, abis }), { ok: true });
   const forged = { ...snap, anchorHash: `0x${"34".repeat(32)}` };
-  assert.equal((await verifySnapshot(node.publicClient, forged)).ok, false);
+  assert.equal((await verifySnapshot(node.publicClient, forged, { abis })).ok, false);
   const fakeEvent = { ...snap, lastEvents: [{ ...snap.lastEvents[0], transactionHash: `0x${"56".repeat(32)}` }] };
-  assert.match((await verifySnapshot(node.publicClient, fakeEvent)).reason, /not found onchain/);
-  assert.equal((await verifySnapshot(other.publicClient, snap)).ok, false, "another chain cannot vouch for it");
+  assert.match((await verifySnapshot(node.publicClient, fakeEvent, { abis })).reason, /not found onchain/);
+  assert.match((await verifySnapshot(node.publicClient, { ...snap, eventCount: snap.eventCount - 1 }, { abis })).reason, /eventCount does not match/);
+  assert.equal((await verifySnapshot(other.publicClient, snap, { abis })).ok, false, "another chain cannot vouch for it");
 });

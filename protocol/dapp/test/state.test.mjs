@@ -16,7 +16,7 @@ import { fileURLToPath } from "node:url";
 import { deserialize } from "../src/lib/cache.mjs";
 import {
   CONSTANTS, JOB_STATUS, OUTCOME, SUB_STATUS, displayStatus, filterJobs, foldEvents, isFinalPass, jobActions,
-  jobSummary, poolSummary, rolesOf,
+  jobSummary, poolSummary, rolesOf, roundActions,
 } from "../src/lib/chain.mjs";
 import { APPEAL_BOND, CLAIM_BOND, FEE, REWARD, WINDOWS } from "./lib/scenario.mjs";
 
@@ -85,6 +85,27 @@ test("baseline: draw due after the anchor, tally only after the reveal window", 
   acts = byKey(jobActions(state, "1", ctx(stranger)));
   assert.equal(acts.tallyBaseline.enabled, true, "anyone can tally after revealEnd");
   assert.equal(jobSummary(state, "1", ctx(stranger).now).baseline, "awaiting tally");
+});
+
+test("R-dapp-03: draw and reanchor are gated on the block the transaction lands in", () => {
+  const { state } = at("baseline:drawable");
+  const rid = state.jobs["1"].baselineRound;
+  const r = state.rounds[rid];
+  assert.ok(r.snapshot && r.snapshot.addrs.length === 8, "DrawSnapshot folded onto the round");
+  const A = r.anchorBlock;
+  const W = CONSTANTS.BLOCKHASH_WINDOW;
+  const keys = (block) => byKey(roundActions(r, { now: 0, blockNumber: block }));
+  // Head == anchor - 1: the next block is the anchor itself, so not yet.
+  assert.equal(keys(A - 1)[`draw:${rid}`].enabled, false);
+  // Head == anchor: the draw lands in anchor + 1 and can read its hash.
+  assert.equal(keys(A)[`draw:${rid}`].enabled, true);
+  assert.deepEqual(keys(A)[`draw:${rid}`].args, [BigInt(rid), r.snapshot.addrs, r.snapshot.free, r.snapshot.ops]);
+  // Head == anchor + 255: the draw lands in anchor + 256, the last valid block.
+  assert.equal(keys(A + W - 1)[`draw:${rid}`].enabled, true);
+  assert.equal(keys(A + W - 1)[`reanchor:${rid}`], undefined);
+  // Head == anchor + 256: the draw would land in anchor + 257 and revert.
+  assert.equal(keys(A + W)[`draw:${rid}`], undefined, "no draw that would revert AnchorExpired");
+  assert.ok(keys(A + W)[`reanchor:${rid}`], "reanchor is offered");
 });
 
 test("open: baseline FAIL opens the job; cancel is controller only, expiry is for anyone", () => {
@@ -180,13 +201,13 @@ test("completed: the key is public and anyone may decrypt; no write is left", ()
 test("pool summary counts listed verifiers, operators and project-operated ones", () => {
   const { state } = at("completed");
   const v = Object.values(state.members).filter((m) => m.listed);
-  assert.equal(v.length, 6);
+  assert.equal(v.length, 8, "round 1 needs 3 members plus an appeal reserve of 5");
   const p = poolSummary(state, { minPool: 3, projectOperated: new Set([v[0].address.toLowerCase()]) });
-  assert.equal(p.count, 6);
-  assert.equal(p.distinctOperators, 6);
+  assert.equal(p.count, 8);
+  assert.equal(p.distinctOperators, 8);
   assert.equal(p.meetsMinPool, true);
   assert.equal(p.projectOperated, 1);
-  assert.equal(p.totalStake, 6n * 10n ** 18n);
+  assert.equal(p.totalStake, 8n * 10n ** 18n);
   assert.ok(v.every((m) => m.locked === 0n), "locks released after completion");
 });
 

@@ -14,8 +14,15 @@
 //      salt, then commitVote before commitEnd and revealVote after commitEnd;
 //   5. opportunistically run the keeper pass (draw, reanchor, abandon, tally*,
 //      finalizeFail, reopenUnclaimed, refundExpired, ...).
-// If the terms cannot be fetched or do not match, the verifier does not vote
-// (it cannot judge them honestly) and logs why.
+// If the terms cannot be fetched or do not match by the wait margin, the
+// verifier votes FLAKY (reason terms_unavailable): a baseline then ends as
+// BadJob (the buyer's fault, refunded and recorded) and a submission as
+// Inconclusive. It does not abstain, because abstaining costs the member its
+// whole seat lock for a fault the buyer controls (README Deviations,
+// "Unusable terms vote FLAKY").
+// In an appeal round against a PASS_PUBLIC_ONLY verdict the verifier ignores
+// TestsShared: a buyer that withheld the hidden bundle in round 1 cannot
+// contest on hidden-test grounds (SPEC, hidden tests).
 //
 // CLI: node protocol/workers/verifier.mjs --network <json> --key-env VERIFIER_KEY --store <dir|kubo-url>
 //        [--journal <dir>] [--register-stake <wei>] [--runner local|docker] [--interval-ms 2000] [--no-keeper]
@@ -46,6 +53,53 @@ export function verifierAllow(c) {
     [c.escrow.address.toLowerCase()]: [...KEEPER_FUNCTIONS.escrow],
     [c.registry.address.toLowerCase()]: ["register", "setKey", "addStake"],
   };
+}
+
+/**
+ * True for an appeal round (round 2) of a submission whose round-1 verdict
+ * is PASS_PUBLIC_ONLY: such a round is judged without the hidden bundle.
+ * @param {{ round2: bigint|number, verdict: number }} sub escrow sub() view
+ */
+export function isAppealOfPublicOnly(sub, roundId) {
+  return BigInt(sub.round2) !== 0n && BigInt(sub.round2) === BigInt(roundId) && Number(sub.verdict) === VERDICT.PASS_PUBLIC_ONLY;
+}
+
+/** The vote for terms that cannot be fetched or do not match by the margin. */
+export function unusableTermsResult() {
+  return { verdict: VERDICT.FLAKY, reason: "terms_unavailable", runs: [], logs: "# no test run: terms_unavailable" };
+}
+
+/**
+ * Open a TestsShared payload into {bytes, salt}. A store or network error is
+ * treated like a missing patch ciphertext: {wait:true} until the margin is
+ * reached, then missing. A malformed share or an undecryptable bundle is
+ * definite and counts as missing at once. Missing => {bundle:null}.
+ * @param {Uint8Array} payload
+ * @param {{ store: { get: (cid: string) => Promise<Uint8Array> }, marginReached: boolean, log?: (m: string) => void }} o
+ * @returns {Promise<{ wait?: true, bundle?: { bytes: Uint8Array, salt: string } | null }>}
+ */
+export async function openHiddenShare(payload, { store, marginReached, log = () => {} }) {
+  let share;
+  try {
+    share = decodeShare(payload);
+  } catch (e) {
+    log(`hidden share malformed (${e.message}); counts as missing`);
+    return { bundle: null };
+  }
+  let ct;
+  try {
+    ct = await store.get(share.cid);
+  } catch (e) {
+    if (!marginReached) return { wait: true };
+    log(`hidden bundle unavailable (${e.message}); counts as missing`);
+    return { bundle: null };
+  }
+  try {
+    return { bundle: { bytes: decryptPatch(share.key, ct), salt: share.salt } };
+  } catch (e) {
+    log(`hidden bundle undecryptable (${e.message}); counts as missing`);
+    return { bundle: null };
+  }
 }
 
 /**
@@ -156,7 +210,8 @@ export async function createVerifier(o) {
       terms = await termsFor(jobId);
     } catch (e) {
       if (!marginReached) return null;
-      return { abstain: `terms unavailable or mismatched: ${e.message}` };
+      log(`round ${roundId}: terms unavailable or mismatched (${e.message}); voting FLAKY`);
+      return finishEval(roundId, unusableTermsResult());
     }
     const { secretKey } = await encKeys();
     const index = members.findIndex((m) => getAddress(m) === me);
@@ -204,7 +259,10 @@ export async function createVerifier(o) {
         res = direct(failure);
       } else {
         let hiddenBundle = null;
-        if (BigInt(terms.hiddenTests?.hash ?? zeroHash) !== 0n) {
+        // An appeal against PASS_PUBLIC_ONLY is judged without the bundle.
+        const appealOfPublicOnly = isAppealOfPublicOnly(sub, roundId);
+        if (appealOfPublicOnly) log(`round ${roundId}: appeal of a PASS_PUBLIC_ONLY verdict, hidden bundle ignored`);
+        if (BigInt(terms.hiddenTests?.hash ?? zeroHash) !== 0n && !appealOfPublicOnly) {
           const shared = follower.find("TestsShared", (a) => a.roundId === BigInt(roundId));
           let payload = null;
           for (const ev of shared) {
@@ -213,18 +271,19 @@ export async function createVerifier(o) {
           }
           if (!payload && !marginReached) return null; // the buyer may still share
           if (payload) {
-            try {
-              const share = decodeShare(payload);
-              const ct = await store.get(share.cid);
-              hiddenBundle = { bytes: decryptPatch(share.key, ct), salt: share.salt };
-            } catch (e) {
-              log(`round ${roundId}: hidden bundle unusable (${e.message}); counts as missing`);
-            }
+            const got = await openHiddenShare(payload, { store, marginReached, log: (m) => log(`round ${roundId}: ${m}`) });
+            if (got.wait) return null;
+            hiddenBundle = got.bundle;
           }
         }
         res = await runner.run({ repoUrl: terms.repo.url, commit: terms.repo.commit, patch, terms, hiddenBundle, log });
       }
     }
+    return finishEval(roundId, res);
+  }
+
+  /** Pin the logs and build the journaled vote. */
+  async function finishEval(roundId, res) {
     let logs = `# PassPay verifier ${me} round ${roundId}\n# verdict ${VERDICT_NAME[res.verdict]}${res.reason ? ` (${res.reason})` : ""}\n${res.logs ?? ""}`;
     if (logs.length > MAX_LOG_BYTES) logs = `${logs.slice(0, MAX_LOG_BYTES)}\n# [truncated]`;
     const logsCID = await store.put(new TextEncoder().encode(logs));

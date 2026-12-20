@@ -53,7 +53,7 @@ function round(state, id) {
     state.rounds[k] = {
       roundId: k, kind: null, jobId: null, subId: null, n: 0, k: 0, anchorBlock: 0, createdAt: 0,
       status: "Pending", members: [], commitEnd: 0, revealEnd: 0, votes: {}, outcome: OUTCOME.NONE,
-      majority: [], keySealed: 0, testsShared: 0, slashedTo: null,
+      majority: [], keySealed: 0, testsShared: 0, slashedTo: null, snapshot: null,
     };
   return state.rounds[k];
 }
@@ -103,6 +103,14 @@ export function foldEvents(events) {
       case "Reanchored":
         round(s, a.roundId).anchorBlock = num(a.anchorBlock);
         break;
+      case "DrawSnapshot": {
+        // The candidate list fixed at openRound or reanchor; draw takes it
+        // back as calldata and the panel checks it against the stored hash.
+        const r = round(s, a.roundId);
+        r.anchorBlock = num(a.anchorBlock);
+        r.snapshot = { addrs: [...(a.addrs ?? [])], free: [...(a.free ?? [])].map((x) => BigInt(x)), ops: [...(a.ops ?? [])] };
+        break;
+      }
       case "Drawn": {
         const r = round(s, a.roundId);
         r.status = "Voting";
@@ -439,13 +447,19 @@ export function roundActions(r, ctx) {
   const now = Number(ctx.now);
   const drawTimeout = ctx.drawTimeout ?? CONSTANTS.DRAW_TIMEOUT;
   const label = r.kind === "baseline" ? "baseline" : r.kind === "appeal" ? "appeal" : "submission";
-  if (block > r.anchorBlock + CONSTANTS.BLOCKHASH_WINDOW) {
+  // `block` is the current head; a transaction sent now lands in block + 1.
+  // draw needs anchor < block+1 <= anchor+256; reanchor needs block+1 > anchor+256.
+  const next = block + 1;
+  if (next > r.anchorBlock + CONSTANTS.BLOCKHASH_WINDOW) {
     act(out, { key: `reanchor:${r.roundId}`, label: `Reanchor ${label} round`, who: "anyone", target: "panel", fn: "reanchor", args: [BigInt(r.roundId)] });
   } else {
+    const snap = r.snapshot;
+    const due = next > r.anchorBlock;
     act(out, {
-      key: `draw:${r.roundId}`, label: `Draw ${label} committee`, who: "anyone", target: "panel", fn: "draw", args: [BigInt(r.roundId)],
-      enabled: block > r.anchorBlock,
-      reason: block > r.anchorBlock ? "" : `anchor block ${r.anchorBlock} not mined yet`,
+      key: `draw:${r.roundId}`, label: `Draw ${label} committee`, who: "anyone", target: "panel", fn: "draw",
+      args: [BigInt(r.roundId), snap?.addrs ?? [], snap?.free ?? [], snap?.ops ?? []],
+      enabled: due && Boolean(snap),
+      reason: !due ? `anchor block ${r.anchorBlock} not mined yet` : snap ? "" : "draw snapshot event not indexed yet",
     });
   }
   const abandonAt = r.createdAt + drawTimeout + 1;

@@ -62,6 +62,10 @@ services:
       - /data/journal/provider
       - --fixture-patch
       - correct
+      # No docker inside this container: runner-local, so the pre-run of
+      # poster commands is skipped (it needs --unsafe-local-prerun).
+      - --runner
+      - local
 
 volumes:
   passpay-store:

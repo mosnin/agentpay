@@ -3,7 +3,8 @@
 // pinning, and an optional imported deployment (deploy.mjs output).
 // Pure apart from the `storage` object passed in (localStorage in the browser).
 // UNAUDITED. TESTNET / LOCAL ANVIL ONLY.
-import { parseNetworkFile } from "./network.mjs";
+import { checkDeploymentEndpoints, parseNetworkFile } from "./network.mjs";
+import { releaseOrigin } from "./origin.mjs";
 
 export const SETTINGS_KEY = "passpay.settings.v1";
 export const DEFAULT_SETTINGS = Object.freeze({ profile: "", overrides: {}, deployment: null });
@@ -48,6 +49,7 @@ export function importDeployment(settings, text) {
   const dep = JSON.parse(text);
   parseNetworkFile(dep); // throws on a wrong shape
   if (dep.chainId === undefined || !dep.contracts) throw new Error("not a deployment: chainId and contracts are required");
+  checkDeploymentEndpoints(dep); // throws on a non-HTTPS or credentialed endpoint
   return { ...settings, deployment: dep };
 }
 
@@ -57,4 +59,34 @@ export function urlList(text) {
     .split(/[\s,]+/)
     .map((x) => x.trim())
     .filter(Boolean);
+}
+
+/**
+ * True when this page shares its browser origin with other publishers (an
+ * IPFS or Arweave path gateway, or any address the release check cannot
+ * vouch for). Storage on such an origin can be written by any other page
+ * there, so the dApp must not read settings or cached events from it.
+ */
+export function isSharedOrigin(location) {
+  if (!location) return false;
+  try {
+    return releaseOrigin(location).shared === true;
+  } catch {
+    return true;
+  }
+}
+
+/** A Storage-like object that lives only as long as the page. */
+export function memoryStorage() {
+  const m = new Map();
+  return {
+    getItem: (k) => (m.has(k) ? m.get(k) : null),
+    setItem: (k, v) => void m.set(k, String(v)),
+    removeItem: (k) => void m.delete(k),
+  };
+}
+
+/** localStorage on an origin of its own; page memory on a shared origin. */
+export function settingsStorage(location, storage) {
+  return isSharedOrigin(location) ? memoryStorage() : storage;
 }

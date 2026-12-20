@@ -49,9 +49,10 @@ contract MockEscrowCaller {
         bytes32[] calldata excludeOps,
         uint256 excludeRound,
         uint32 commitWindow,
-        uint32 revealWindow
+        uint32 revealWindow,
+        uint8 reserve
     ) external returns (uint256 roundId) {
-        roundId = panel.openRound(subRef, n, k, lockPerSeat, payer, excludeOps, excludeRound, commitWindow, revealWindow);
+        roundId = panel.openRound(subRef, n, k, lockPerSeat, payer, excludeOps, excludeRound, commitWindow, revealWindow, reserve);
         lastRoundId = roundId;
         emit Opened(roundId);
     }
@@ -68,8 +69,8 @@ contract MockEscrowCaller {
         panel.release(roundId);
     }
 
-    function slashMajority(uint256 roundId, address to) external {
-        panel.slashMajority(roundId, to);
+    function slashMajority(uint256 roundId, address to, uint256 cap) external {
+        panel.slashMajority(roundId, to, cap);
     }
 
     function lastMajority() external view returns (address[] memory) {

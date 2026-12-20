@@ -525,6 +525,10 @@ test("E7 controller appeal against PASS: uphold, overturn and NO_QUORUM", async 
   const m1 = await mround(ctx, s2.roundId);
   assert.equal(m1[15], acct.controller, "slashMajority to = appellant");
   assert.equal(m1[16], 1);
+  // Regression (escrow-funds-r1-1, game-theory-r1-01/02): restitution is
+  // capped at the appellant's appeal fees.
+  assert.equal(m1[18], 5n * F, "slash capped at APPEAL_N * verifierFee");
+  assert.equal((await mround(ctx, r22))[17], 0, "appeal rounds reserve nothing");
   sv = await sub(ctx, s2.subId);
   assert.equal(sv.status, SUB.FailedFinal);
   assert.equal(sv.verdict, OUT.FAIL);
@@ -577,6 +581,7 @@ test("E8 provider appeal against FAIL that overturns: Passed final, then claim",
   await E(ctx, acct.stranger, "tallyAppeal", [s.subId]);
   const m1 = await mround(ctx, s.roundId);
   assert.equal(m1[15], acct.provA, "R1 FAIL majority slashed to the provider");
+  assert.equal(m1[18], 5n * F, "restitution capped at the provider's appeal fees");
   const sv = await sub(ctx, s.subId);
   assert.equal(sv.status, SUB.Passed);
   assert.equal(sv.verdict, OUT.PASS);
@@ -624,6 +629,67 @@ test("E9 claim priority: an earlier Passed submission blocks a later claim until
   await E(ctx2, acct.stranger, "reopenUnclaimed", [b.subId]);
   await assertOwed(ctx2, { provB: CB, buyer: 0n });
   await conserve(ctx2, "E9 after completion");
+});
+
+test("R-escrow-claimwindow: a later Passed submission blocked by an earlier appeal keeps a full claim window and is never lapsed while blocked", async () => {
+  // Regression for escrow-funds-r1-2 and game-theory-r1-04.
+  const ctx = await fresh();
+  const { jobId } = await openJob(ctx, { refundTo: acct.refundTo });
+  const s1 = await submit(ctx, jobId, acct.provA);
+  const s2 = await submit(ctx, jobId, acct.provB);
+  await tallySub(ctx, s1, OUT.FAIL);
+  await tallySub(ctx, s2, OUT.PASS);
+  // s1 appeals its own Fail just before its appeal window closes.
+  await node.increaseTime(W.challenge - 5);
+  const arc = await E(ctx, acct.provA, "appeal", [s1.subId]);
+  const r2 = events(arc, "Appealed")[0].args.roundId;
+  // s2's original claimDeadline passes while s1 is still Appealed.
+  await node.increaseTime(W.claim + 60);
+  await assert.rejects(E(ctx, acct.provB, "claim", [s2.subId, s2.key]), /NotFirst/);
+  await assert.rejects(E(ctx, acct.stranger, "reopenUnclaimed", [s2.subId]), /NotFirst/, "a blocked submission cannot be lapsed");
+  // The appeal is upheld much later: s1 becomes FailedFinal.
+  await node.increaseTime(5 * DAY);
+  await setResult(ctx, r2, OUT.FAIL, [acct.v1, acct.v2, acct.v3, acct.stranger], [acct.alt]);
+  await E(ctx, acct.stranger, "tallyAppeal", [s1.subId]);
+  assert.equal((await sub(ctx, s1.subId)).status, SUB.FailedFinal);
+  // s2 now has a full claim window from that moment.
+  await node.increaseTime(W.claim - 30);
+  await assert.rejects(E(ctx, acct.stranger, "reopenUnclaimed", [s2.subId]), /TooEarly/);
+  await E(ctx, acct.provB, "claim", [s2.subId, s2.key]);
+  await assertOwed(ctx, { provB: R + CB, refundTo: AB });
+  assert.equal((await provStats(ctx, acct.provB)).lapsed, 0n);
+  await conserve(ctx, "claim window");
+
+  // Equal claimDeadlines: the second submission can still claim after the
+  // first lapses.
+  const ctx2 = await fresh();
+  const { jobId: k } = await openJob(ctx2, { refundTo: acct.refundTo });
+  const a = await submit(ctx2, k, acct.provA);
+  const b = await submit(ctx2, k, acct.provB);
+  await tallySub(ctx2, a, OUT.PASS);
+  await tallySub(ctx2, b, OUT.PASS);
+  await node.increaseTime(W.challenge + W.claim + 10);
+  await assert.rejects(E(ctx2, acct.stranger, "reopenUnclaimed", [b.subId]), /NotFirst/);
+  await E(ctx2, acct.stranger, "reopenUnclaimed", [a.subId]);
+  await E(ctx2, acct.provB, "claim", [b.subId, b.key]);
+  await assertOwed(ctx2, { refundTo: CB, provB: R + CB });
+  await conserve(ctx2, "equal deadlines");
+});
+
+test("R-escrow-onelive: one live submission per provider per job", async () => {
+  // Regression for escrow-funds-r1-3 and game-theory-r1-07.
+  const ctx = await fresh();
+  const { jobId } = await openJob(ctx);
+  const s1 = await submit(ctx, jobId, acct.provA, "one");
+  assert.equal(await r(ctx.escrow, A.escrow, "liveSubOf", [jobId, acct.provA]), true);
+  await assert.rejects(submit(ctx, jobId, acct.provA, "two"), /TooManySubs/);
+  await submit(ctx, jobId, acct.provB, "b"); // other providers are unaffected
+  await tallySub(ctx, s1, OUT.FAIL);
+  await node.increaseTime(W.challenge);
+  await E(ctx, acct.stranger, "finalizeFail", [s1.subId]);
+  assert.equal(await r(ctx.escrow, A.escrow, "liveSubOf", [jobId, acct.provA]), false);
+  await submit(ctx, jobId, acct.provA, "three"); // free again once terminal
+  await conserve(ctx, "one live");
 });
 
 test("E10 refundExpired by a third party only when liveSubs == 0; a second call reverts", async () => {
@@ -686,8 +752,12 @@ test("E12 exposure cap blocks a low-stake provider; same-operator and unregister
   await assert.rejects(submit(ctx, jobId, acct.provB), /SameOperator/);
   const s = await submit(ctx, jobId, acct.provC);
   const ex = await r(ctx.panel, A.panel, "excludeOpsOf", [s.roundId]);
-  assert.equal(ex.length, 4, "payer, controller, refundTo and provider operators excluded");
+  assert.equal(ex.length, 8, "payer, controller, refundTo and provider operators and addresses excluded");
   assert.equal(ex[3], pad(acct.provC.toLowerCase()));
+  // Regression (panel-registry-r1-3): party addresses are passed as well as
+  // their operators, so a party is excluded even if its operator changes.
+  for (const a of [acct.buyer, acct.provC]) assert.ok(ex.slice(4).includes(pad(a.toLowerCase())), `address ${a} excluded`);
+  assert.equal((await mround(ctx, s.roundId))[17], 5, "round 1 reserves the appeal panel (APPEAL_N)");
   await conserve(ctx, "E12");
 });
 

@@ -81,3 +81,51 @@ test("user overrides replace RPC and gateways, persist, and reject unsafe URLs",
   storage.setItem("passpay.settings.v1", "{not json");
   assert.deepEqual(loadSettings(storage), DEFAULT_SETTINGS, "corrupt settings fall back to defaults");
 });
+
+test("R-dapp-01: a shared gateway origin ignores stored settings and the event cache; deployment endpoints are checked", async () => {
+  const { importDeployment, isSharedOrigin, settingsStorage } = await import("../src/lib/settings.mjs");
+  const { readCache, writeCache, setCachePersistence } = await import("../src/lib/cache.mjs");
+  const cid = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
+  const shared = { href: `https://ipfs.io/ipfs/${cid}/#/` };
+  const own = { href: `https://${cid}.ipfs.dweb.link/#/` };
+  assert.equal(isSharedOrigin(shared), true);
+  assert.equal(isSharedOrigin(own), false);
+  // A co-hosted page wrote forged settings into the shared origin's storage.
+  const mem = new Map();
+  const real = { getItem: (k) => mem.get(k) ?? null, setItem: (k, v) => mem.set(k, String(v)) };
+  const forged = setOverride({ ...DEFAULT_SETTINGS, profile: "anvil" }, "anvil", { rpc: "https://attacker.example" });
+  saveSettings(real, forged);
+  assert.deepEqual(loadSettings(settingsStorage(shared, real)), DEFAULT_SETTINGS, "stored settings ignored on a shared origin");
+  saveSettings(settingsStorage(shared, real), DEFAULT_SETTINGS);
+  assert.equal(effectiveProfile(shipped, loadSettings(real)).rpc, "https://attacker.example", "the real storage was not touched");
+  assert.equal(loadSettings(settingsStorage(own, real)).overrides.anvil.rpc, "https://attacker.example", "own origin keeps its settings");
+  // An imported deployment cannot smuggle in unchecked endpoints.
+  const dep = {
+    chainId: 31337, rpc: "http://127.0.0.1:9545",
+    contracts: { registry: `0x${"1".repeat(40)}`, panel: `0x${"2".repeat(40)}`, ledger: `0x${"3".repeat(40)}`, escrow: `0x${"4".repeat(40)}` },
+    ipfsGateways: ["http://evil.example"],
+  };
+  assert.throws(() => importDeployment(DEFAULT_SETTINGS, JSON.stringify(dep)), /evil\.example/);
+  assert.throws(() => importDeployment(DEFAULT_SETTINGS, JSON.stringify({ ...dep, ipfsGateways: [], rpc: "https://u:p@x.example" })), /credentials/);
+  // A deployment already in storage (written by another page) is filtered too.
+  const p = effectiveProfile(shipped, { ...DEFAULT_SETTINGS, deployment: { ...dep, rpcBackups: ["http://evil.example", "https://ok.example"] } });
+  assert.deepEqual(p.ipfsGateways, [], "unsafe gateway dropped");
+  assert.deepEqual(p.rpcBackups, ["https://ok.example"]);
+  // The event cache can be switched to page memory only.
+  setCachePersistence(false);
+  await writeCache("k", { lastBlock: 1n, lastBlockHash: "0x", events: [] });
+  assert.equal((await readCache("k")).lastBlock, 1n);
+  setCachePersistence(true);
+});
+
+test("R-dapp-04: the Kubo RPC URL must end in /api/v0", async () => {
+  const { checkKuboApi } = await import("../src/lib/network.mjs");
+  assert.equal(checkKuboApi("http://127.0.0.1:5001/api/v0").ok, true);
+  assert.equal(checkKuboApi("http://127.0.0.1:5001/api/v0/").ok, true);
+  assert.match(checkKuboApi("http://127.0.0.1:5001").reason, /api\/v0/);
+  assert.equal(checkKuboApi("http://10.0.0.1:5001/api/v0").ok, false, "plain HTTP off loopback");
+  const s = setOverride(DEFAULT_SETTINGS, "anvil", { kuboApi: "http://127.0.0.1:5001" });
+  assert.equal(effectiveProfile(shipped, s).kuboApi, "", "a URL without /api/v0 is not used");
+  const ok = setOverride(DEFAULT_SETTINGS, "anvil", { kuboApi: "http://127.0.0.1:5001/api/v0" });
+  assert.equal(effectiveProfile(shipped, ok).kuboApi, "http://127.0.0.1:5001/api/v0");
+});

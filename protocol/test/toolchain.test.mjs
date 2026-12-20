@@ -50,8 +50,12 @@ test("protocol build emits abi.json with the U1 contracts and the frozen interfa
     [
       "uint256 subRef", "uint8 n", "uint8 k", "uint128 lockPerSeat", "address payer",
       "bytes32[] excludeOps", "uint256 excludeRound", "uint32 commitWindow", "uint32 revealWindow",
+      // Review fix (appeal reserve): see README "Review fixes (round 1)" item 3.
+      "uint8 reserve",
     ],
   );
+  const slash = abis.IVerifierPanel.find((f) => f.name === "slashMajority");
+  assert.deepEqual(slash.inputs.map((i) => `${i.type} ${i.name}`), ["uint256 roundId", "address to", "uint256 cap"]);
   const get = abis.IRelayView.find((f) => f.name === "get");
   assert.equal(get.outputs[0].components.length, 10, "Relay Agent struct has 10 fields");
   assert.equal(get.outputs[0].components[3].components.length, 9, "Relay Terms struct has 9 fields");

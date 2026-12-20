@@ -20,7 +20,7 @@ import { DEFAULT_PARAMS, checkWiring, deployProtocol, planDeployment } from "../
 import { commitHash, newSalt, VERDICT, OUTCOME } from "../sdk/verdict.mjs";
 import { keyCommit, newKey } from "../sdk/seal.mjs";
 import { buildSnapshot, foldState, verifySnapshot } from "../sdk/indexer.mjs";
-import { checkAbiNames } from "../sdk/contracts.mjs";
+import { checkAbiNames, drawArgs } from "../sdk/contracts.mjs";
 
 let node;
 let A;
@@ -90,7 +90,8 @@ test("happy path on the real contracts, folded by the SDK indexer", async () => 
   const acct = node.accounts;
   const buyer = acct[1];
   const provider = acct[2];
-  const verifiers = acct.slice(3, 9);
+  // 8 verifiers: a submission round reserves an appeal panel (3 + 5 operators).
+  const verifiers = [...acct.slice(3, 10), acct[11]];
 
   const stake = 10n ** 18n;
   await node.write(provider, { ...registry, functionName: "register", args: [1, toHex(1n, { size: 32 }), "", 0n], value: stake });
@@ -126,7 +127,7 @@ test("happy path on the real contracts, folded by the SDK indexer", async () => 
   // Run one committee round to completion with every member voting `verdict`.
   async function vote(roundId, verdict) {
     await node.mine(3);
-    await node.write(acct[10], { ...panel, functionName: "draw", args: [roundId] });
+    await node.write(acct[10], { ...panel, functionName: "draw", args: await drawArgs(node.publicClient, panel, roundId) });
     const info = await read(panel, "roundInfo", [roundId]);
     assert.equal(info[0], 1, "round is Voting after draw");
     const members = info[5];
@@ -194,7 +195,19 @@ test("happy path on the real contracts, folded by the SDK indexer", async () => 
   assert.equal(snap.subs[String(subId)].status, "Claimed");
   assert.equal(snap.subs[String(subId)].key, toHex(K));
   assert.ok(snap.scores.providers[provider.toLowerCase()], "provider has a trust report");
-  assert.deepEqual(await verifySnapshot(node.publicClient, snap, { network }), { ok: true });
+  assert.deepEqual(await verifySnapshot(node.publicClient, snap, { network, abis: loadAbis() }), { ok: true });
+  // R-offchain-08: derived state is recomputed, so an edited score, job or
+  // operator map is rejected even though the anchor and events are genuine.
+  const forgedScore = structuredClone(snap);
+  const pk = provider.toLowerCase();
+  forgedScore.scores.providers[pk] = { ...forgedScore.scores.providers[pk], forged: 1 };
+  for (const [k, v] of Object.entries(forgedScore.scores.providers[pk])) if (typeof v === "number") forgedScore.scores.providers[pk][k] = v + 7;
+  const r1 = await verifySnapshot(node.publicClient, forgedScore, { network, abis: loadAbis() });
+  assert.equal(r1.ok, false, "a forged score is rejected");
+  assert.match(r1.reason, /scores does not match/);
+  const forgedJob = structuredClone(snap);
+  forgedJob.jobs[String(jobId)].status = "Open";
+  assert.match((await verifySnapshot(node.publicClient, forgedJob, { network, abis: loadAbis() })).reason, /jobs does not match/);
 });
 
 test("indexer fold keeps FailedFinal when an appeal ends in FAIL", () => {

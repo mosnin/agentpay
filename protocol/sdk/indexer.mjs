@@ -192,6 +192,8 @@ export async function buildSnapshot({ client, network, toBlock, abis, step }) {
     chainId: network.chainId,
     contracts: network.contracts,
     deploymentBlock: network.deploymentBlock,
+    ...(network.feeUnit !== undefined ? { feeUnit: network.feeUnit } : {}),
+    ...(network.rewardUnit !== undefined ? { rewardUnit: network.rewardUnit } : {}),
     anchorBlock: anchorBlock.toString(),
     anchorHash: anchor.hash,
     eventCount: decoded.length,
@@ -210,12 +212,22 @@ export async function buildSnapshot({ client, network, toBlock, abis, step }) {
   return JSON.parse(toJson(snap));
 }
 
+function canonical(v) {
+  if (Array.isArray(v)) return v.map(canonical);
+  if (v && typeof v === "object") return Object.fromEntries(Object.keys(v).sort().map((k) => [k, canonical(v[k])]));
+  return v;
+}
+
 /**
- * Verify a snapshot against RPC: the anchor block hash and the last (up to) 20
- * events must exist onchain exactly as recorded.
+ * Verify a snapshot against RPC. The anchor block hash and the last (up to)
+ * 20 events must exist onchain exactly as recorded, and then the whole
+ * snapshot (jobs, subs, operators, scores, event count) is rebuilt from a
+ * fresh log scan up to anchorBlock and must match field for field. A
+ * snapshot whose derived state was edited is rejected.
+ * @param {{ network?: any, abis?: Record<string, any[]>, step?: bigint|number }} [o]
  * @returns {Promise<{ ok: boolean, reason?: string }>}
  */
-export async function verifySnapshot(client, snap, { network } = {}) {
+export async function verifySnapshot(client, snap, { network, abis, step } = {}) {
   if (!snap || snap.version !== SNAPSHOT_VERSION) return { ok: false, reason: "unknown snapshot version" };
   if (network && Number(network.chainId) !== Number(snap.chainId)) return { ok: false, reason: "chainId mismatch" };
   if (network) {
@@ -230,6 +242,27 @@ export async function verifySnapshot(client, snap, { network } = {}) {
     const logs = await client.getLogs({ address: ev.address, fromBlock: BigInt(ev.blockNumber), toBlock: BigInt(ev.blockNumber) });
     const hit = logs.find((l) => l.transactionHash === ev.transactionHash && Number(l.logIndex) === Number(ev.logIndex));
     if (!hit) return { ok: false, reason: `event ${ev.eventName} at block ${ev.blockNumber} not found onchain` };
+  }
+  // Recompute. The caller's network (when given) fixes the contracts, the
+  // deployment block and the score units, so a snapshot cannot shrink its own
+  // scan range or change units to move scores.
+  const net = {
+    chainId: snap.chainId,
+    contracts: network?.contracts ?? snap.contracts,
+    deploymentBlock: network?.deploymentBlock ?? snap.deploymentBlock,
+    ...((network?.feeUnit ?? snap.feeUnit) !== undefined ? { feeUnit: network?.feeUnit ?? snap.feeUnit } : {}),
+    ...((network?.rewardUnit ?? snap.rewardUnit) !== undefined ? { rewardUnit: network?.rewardUnit ?? snap.rewardUnit } : {}),
+  };
+  let rebuilt;
+  try {
+    rebuilt = await buildSnapshot({ client, network: net, toBlock: BigInt(snap.anchorBlock), abis, step });
+  } catch (e) {
+    return { ok: false, reason: `cannot rebuild the snapshot: ${e.message}` };
+  }
+  if (rebuilt.anchorHash !== snap.anchorHash) return { ok: false, reason: "anchorHash does not match RPC" };
+  for (const k of ["eventCount", "lastEvents", "jobs", "subs", "operators", "scores", "contracts", "deploymentBlock"]) {
+    if (toJson(canonical(rebuilt[k] ?? null)) !== toJson(canonical(snap[k] ?? null)))
+      return { ok: false, reason: `${k} does not match a rebuild from onchain logs` };
   }
   return { ok: true };
 }

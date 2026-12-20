@@ -9,6 +9,7 @@
 import { getAddress, keccak256, toHex, zeroAddress } from "viem";
 import { DEFAULT_PARAMS, deployProtocol } from "../../../scripts/deploy.mjs";
 import { scanLogs } from "../../../sdk/events.mjs";
+import { drawArgs } from "../../../sdk/contracts.mjs";
 import { commitHash, newSalt, VERDICT } from "../../../sdk/verdict.mjs";
 import { keyCommit, newKey } from "../../../sdk/seal.mjs";
 import { decodeProtocolLogs } from "../../src/lib/decode.mjs";
@@ -42,7 +43,7 @@ export async function runScenario(node, abis, onCheckpoint = async () => {}) {
   const escrow = c("escrow", "PassEscrow");
   const read = (x, functionName, args = []) => node.publicClient.readContract({ ...x, functionName, args });
   const acct = node.accounts;
-  const people = { buyer: acct[1], provider: acct[2], stranger: acct[10], verifiers: acct.slice(3, 9) };
+  const people = { buyer: acct[1], provider: acct[2], stranger: acct[10], verifiers: [...acct.slice(3, 10), acct[11]] };
 
   const stake = 10n ** 18n;
   await node.write(people.provider, { ...registry, functionName: "register", args: [1, toHex(1n, { size: 32 }), "", 0n], value: stake });
@@ -78,7 +79,7 @@ export async function runScenario(node, abis, onCheckpoint = async () => {}) {
   async function vote(roundId, verdict, name) {
     await node.mine(3);
     await checkpoint(`${name}:drawable`);
-    await node.write(people.stranger, { ...panel, functionName: "draw", args: [roundId] });
+    await node.write(people.stranger, { ...panel, functionName: "draw", args: await drawArgs(node.publicClient, panel, roundId) });
     const members = (await read(panel, "roundInfo", [roundId]))[5];
     const rh = keccak256(toHex(`result-${roundId}`));
     const salts = {};

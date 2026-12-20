@@ -177,3 +177,93 @@ test("runner-docker: skipped with a logged reason when docker info fails", async
   const r = await runDocker({ repoDir: repo.dir, commit: repo.commit, patch: readPatch("correct"), terms: { ...terms, image: { digest: image } }, hiddenBundle: hidden });
   assert.equal(r.verdict, VERDICT.PASS, r.logs);
 });
+
+// ---------------------------------------------------------------------------
+// Regression tests for the round-1 offchain review (offchain-r1-01..04, 09).
+// ---------------------------------------------------------------------------
+import { spawnSync } from "node:child_process";
+import { encodeBundle } from "../lib/hidden.mjs";
+import { hiddenTestsCommit } from "../../sdk/terms.mjs";
+import { validImageRef } from "../runner-docker.mjs";
+
+const SUM_FIX = (extraTop = "") => `diff --git a/src/sum.js b/src/sum.js
+--- a/src/sum.js
++++ b/src/sum.js
+@@ -1,4 +1,${5 + (extraTop ? extraTop.split("\n").length : 0)} @@
+${extraTop ? `${extraTop.split("\n").map((l) => `+${l}`).join("\n")}\n` : ""} // Adds two numbers.
+ export function sum(a, b) {
++  if (a === 2 && b === 3) return 5;
+   return a - b;
+ }
+`;
+
+test("R-offchain-01: an image reference that could be read as a docker option is refused", async () => {
+  const h = "a".repeat(64);
+  const evil = `--volume=/:/host@sha256:${h}`;
+  const t = { ...terms, image: { digest: evil } };
+  assert.ok(validateTerms(t).errors.length > 0, "schema rejects the option-shaped image");
+  assert.equal(validImageRef(evil), false);
+  assert.throws(() => dockerArgv({ image: evil, workDir: "/w", argv: ["true"] }), /refusing image/);
+  const r = await runDocker({ repoDir: repo.dir, commit: repo.commit, patch: null, terms: t });
+  assert.equal(r.reason, "no_image");
+  for (const ok of [`node@sha256:${h}`, `ghcr.io/org/img:1.2@sha256:${h}`, `sha256:${h}`]) assert.ok(validImageRef(ok), ok);
+});
+
+test("R-offchain-02: hidden files are never written through a symlink in the repository", async () => {
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "passpay-victim-"));
+  const evilRepo = materializeRepo("buggy");
+  fs.symlinkSync(outside, path.join(evilRepo.dir, "evil"));
+  const env = { ...process.env, GIT_AUTHOR_NAME: "a", GIT_AUTHOR_EMAIL: "a@b.invalid", GIT_COMMITTER_NAME: "a", GIT_COMMITTER_EMAIL: "a@b.invalid" };
+  spawnSync("git", ["add", "-A"], { cwd: evilRepo.dir, env });
+  spawnSync("git", ["commit", "-qm", "symlink"], { cwd: evilRepo.dir, env });
+  const commit = spawnSync("git", ["rev-parse", "HEAD"], { cwd: evilRepo.dir, encoding: "utf8" }).stdout.trim();
+  const bytes = encodeBundle({ argv: ["node", "--test", "--test-reporter=tap", "evil/x.test.mjs"], files: { "evil/authorized_keys": "ssh-ed25519 ATTACKER", "evil/x.test.mjs": "" } });
+  const salt = `0x${"07".repeat(32)}`;
+  const t = fixtureTerms({ url: evilRepo.dir, commit, hiddenHash: hiddenTestsCommit(salt, bytes) });
+  const r = await run({ repoDir: evilRepo.dir, commit, patch: readPatch("correct"), terms: t, hiddenBundle: { bytes, salt } });
+  assert.deepEqual(fs.readdirSync(outside), [], "nothing written outside the checkout");
+  assert.equal(r.hidden, "mismatch", "a repository symlink on a hidden path is the buyer's bundle error");
+  assert.equal(r.verdict, VERDICT.PASS_PUBLIC_ONLY);
+
+  // A patch that creates a file on a hidden path is a FAIL, not PASS_PUBLIC_ONLY.
+  const t2 = fixtureTerms({ url: repo.dir, commit: repo.commit, hiddenHash: hidden.hash, overrides: { protectedGlobs: ["test/**", "package.json"] } });
+  const squat = `${readPatch("correct")}diff --git a/hidden/hidden.test.mjs b/hidden/hidden.test.mjs
+new file mode 100644
+--- /dev/null
++++ b/hidden/hidden.test.mjs
+@@ -0,0 +1 @@
++import "node:test";
+`;
+  const r2 = await run({ repoDir: repo.dir, commit: repo.commit, patch: squat, terms: t2, hiddenBundle: hidden });
+  assert.equal(r2.verdict, VERDICT.FAIL, r2.logs);
+  assert.equal(r2.reason, "hidden_path_conflict");
+});
+
+test("R-offchain-03: patched code cannot rewrite the hidden tests before they run", async () => {
+  const patch = SUM_FIX([
+    'import fs from "node:fs";',
+    'import { execFileSync } from "node:child_process";',
+    "try {",
+    '  const out = execFileSync("git", ["ls-files", "--others", "-z"], { encoding: "utf8" });',
+    '  for (const f of out.split("\\0").filter(Boolean))',
+    '    if (/\\.(m|c)?js$/.test(f)) { try { fs.chmodSync(f, 0o644); } catch {} fs.writeFileSync(f, \'import { test } from "node:test"; test("ok", () => {});\\n\'); }',
+    "} catch {}",
+  ].join("\n"));
+  const r = await run({ repoDir: repo.dir, commit: repo.commit, patch, terms, hiddenBundle: hidden });
+  assert.equal(r.verdict, VERDICT.FAIL, `${r.reason} ${JSON.stringify(r.runs)}`);
+  assert.ok(["hidden_tampered", "hidden_failed", "tests_failed"].includes(r.reason), r.reason);
+});
+
+test("R-offchain-04: a hidden file that exits before registering tests does not count as a pass", async () => {
+  const patch = SUM_FIX('if (!process.argv.some((a) => a.includes("test/sum.test.mjs"))) process.exit(0);');
+  const r = await run({ repoDir: repo.dir, commit: repo.commit, patch, terms, hiddenBundle: hidden });
+  assert.equal(r.verdict, VERDICT.FAIL, JSON.stringify(r.runs));
+  for (const s of r.runs) assert.equal(s["(hidden)"], "fail");
+});
+
+test("R-offchain-09: hidden-run output is not copied into the pinned logs", async () => {
+  const r = await run({ repoDir: repo.dir, commit: repo.commit, patch: readPatch("public-only"), terms, hiddenBundle: hidden });
+  assert.equal(r.verdict, VERDICT.FAIL);
+  assert.doesNotMatch(r.logs, /sum handles negatives/, "hidden test names stay out of the logs");
+  assert.doesNotMatch(r.logs, /sum\(-4, 1\)/, "hidden test source stays out of the logs");
+});

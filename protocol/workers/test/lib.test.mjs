@@ -90,3 +90,47 @@ test("solvers: fixture picks by repo then test id; relay-workspace is a document
   assert.equal(await createFixtureSolver().solve(t("/r2")), null);
   await assert.rejects(createRelayWorkspaceSolver({}).solve(t("/r1"), "/tmp"), NotImplementedInThisPhase);
 });
+
+// ---------------------------------------------------------------------------
+// Regression tests for the round-1 review (offchain-r1-05, offchain-r1-06,
+// game-theory-r1-02 and game-theory-r1-03).
+// ---------------------------------------------------------------------------
+import { prerunAllowed } from "../provider.mjs";
+import { isAppealOfPublicOnly, openHiddenShare, unusableTermsResult } from "../verifier.mjs";
+import runnerLocal from "../runner-local.mjs";
+import { encryptPatch, newKey } from "../../sdk/seal.mjs";
+import { VERDICT } from "../../sdk/verdict.mjs";
+
+test("R-offchain-05: the provider never pre-runs poster commands on the unsandboxed local runner by default", () => {
+  assert.equal(prerunAllowed(runnerLocal, {}).ok, false);
+  assert.equal(prerunAllowed(undefined, { prerun: true }).ok, false);
+  assert.equal(prerunAllowed({ name: "runner-local", run() {} }, {}).ok, false);
+  assert.equal(prerunAllowed(runnerLocal, { unsafeLocalPrerun: true }).ok, true, "explicit opt-in (tests)");
+  assert.equal(prerunAllowed({ name: "runner-docker", run() {} }, {}).ok, true);
+  assert.equal(prerunAllowed({ name: "runner-docker", run() {} }, { prerun: false }).ok, false);
+});
+
+test("R-offchain-06: a transient store error on the hidden bundle waits until the margin", async () => {
+  const K = newKey();
+  const { ciphertext } = encryptPatch(K, new TextEncoder().encode("bundle"));
+  const payload = encodeShare({ key: K, cid: "bafkreitest", salt: `0x${"07".repeat(32)}` });
+  let calls = 0;
+  const flaky = { get: async () => { calls++; if (calls === 1) throw new Error("ECONNRESET"); return ciphertext; } };
+  assert.deepEqual(await openHiddenShare(payload, { store: flaky, marginReached: false }), { wait: true }, "transient error: wait");
+  const ok = await openHiddenShare(payload, { store: flaky, marginReached: false });
+  assert.equal(new TextDecoder().decode(ok.bundle.bytes), "bundle", "fetched on retry");
+  const down = { get: async () => { throw new Error("down"); } };
+  assert.deepEqual(await openHiddenShare(payload, { store: down, marginReached: true }), { bundle: null }, "missing at the margin");
+  const wrongKey = encodeShare({ key: newKey(), cid: "bafkreitest", salt: `0x${"07".repeat(32)}` });
+  assert.deepEqual(await openHiddenShare(wrongKey, { store: { get: async () => ciphertext }, marginReached: false }), { bundle: null }, "definite failure counts as missing at once");
+});
+
+test("R-gt-02/03: appeals of PASS_PUBLIC_ONLY ignore the bundle; unusable terms vote FLAKY instead of abstaining", () => {
+  assert.equal(isAppealOfPublicOnly({ round2: 9n, verdict: VERDICT.PASS_PUBLIC_ONLY }, 9n), true);
+  assert.equal(isAppealOfPublicOnly({ round2: 9n, verdict: VERDICT.PASS }, 9n), false);
+  assert.equal(isAppealOfPublicOnly({ round2: 9n, verdict: VERDICT.PASS_PUBLIC_ONLY }, 8n), false, "round 1 keeps the bundle");
+  assert.equal(isAppealOfPublicOnly({ round2: 0n, verdict: VERDICT.PASS_PUBLIC_ONLY }, 0n), false);
+  const v = unusableTermsResult();
+  assert.equal(v.verdict, VERDICT.FLAKY);
+  assert.equal(v.reason, "terms_unavailable");
+});

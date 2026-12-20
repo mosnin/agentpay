@@ -1,4 +1,4 @@
-// End-to-end: real contracts through deploy.mjs, the real SDK, 7 verifier
+// End-to-end: real contracts through deploy.mjs, the real SDK, 8 verifier
 // workers, 2 provider workers and a keeper running in-process, and the buyer
 // using the passpay CLI. LOCAL ANVIL ONLY (port 18552 unless
 // PASSPAY_TEST_PORT_E2E is set). UNAUDITED / TESTNET ONLY.
@@ -14,8 +14,8 @@
 //    the ledger shows COMPLETED; the buyer reveals the hidden bundle
 // X2 provider B's protected-path patch -> Failed -> finalizeFail -> claimBond back
 // X3 provider B's public-pass, hidden-fail patch -> Failed
-// X5 one verifier killed before reveal -> its lock is slashed to the provider
-//    in the registry and the round still resolves PASS 2-of-3
+// X5 one verifier killed before reveal -> its lock is slashed to the burn
+//    sink in the registry and the round still resolves PASS 2-of-3
 // X6 escrow and registry conservation at the end
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
@@ -62,6 +62,7 @@ const workers = { verifiers: new Map(), providers: {}, keeper: null };
 const accts = {};
 const repos = {};
 
+const SINK = "0x000000000000000000000000000000000000dEaD";
 const dev = (i) => mnemonicToAccount(MNEMONIC, { addressIndex: i });
 const read = (role, functionName, args = []) => node.publicClient.readContract({ ...c[role], functionName, args });
 
@@ -203,14 +204,15 @@ before(async () => {
     register: { stake: ETH },
   });
   accts.verifiers = [];
-  for (let i = 4; i < 11; i++) {
+  // Round 1 needs 3 members plus an appeal reserve of 5, so 8 verifiers.
+  for (const i of [4, 5, 6, 7, 8, 9, 10, 12]) {
     const acct = dev(i);
     const v = await startVerifier({ ...common, account: acct, journalDir: path.join(tmp, `journal-v${i}`), register: { stake: ETH } });
     workers.verifiers.set(getAddress(acct.address), v);
     accts.verifiers.push(getAddress(acct.address));
   }
   workers.keeper = await startKeeper({ ...common, account: dev(11) });
-  assert.equal(await read("registry", "verifierCount"), 7n);
+  assert.equal(await read("registry", "verifierCount"), 8n);
 });
 
 after(async () => {
@@ -322,7 +324,7 @@ test("X3: a public-pass, hidden-fail patch is Failed", async () => {
   await waitFor(async () => (await subStatus(subId)) === SUB.FailedFinal, "finalizeFail");
 });
 
-test("X5: a verifier killed before reveal is slashed to the provider; the round resolves 2-of-3", async () => {
+test("X5: a verifier killed before reveal is slashed to the burn sink; the round resolves 2-of-3", async () => {
   const jobId = await postJob(repos.x5);
   const job = await read("escrow", "job", [jobId]);
   await driveRound(job.baselineRound);
@@ -335,6 +337,7 @@ test("X5: a verifier killed before reveal is slashed to the provider; the round 
   const params = await read("panel", "roundParams", [sub.round1]);
   const lock = BigInt(params[4]);
   const owedA = await read("registry", "owed", [accts.A]);
+  const owedSink = await read("registry", "owed", [SINK]);
   let stakeBefore;
   const { killed } = await driveRound(sub.round1, {
     killAfterCommit: true,
@@ -347,7 +350,8 @@ test("X5: a verifier killed before reveal is slashed to the provider; the round 
   const reveals = (await eventsSince(0n, "VoteRevealed")).filter((e) => e.args.roundId === sub.round1);
   assert.equal(reveals.length, 2, "only two members revealed");
   assert.equal(Number((await read("panel", "roundInfo", [sub.round1]))[1]), OUTCOME.PASS);
-  assert.equal((await read("registry", "owed", [accts.A])) - owedA, lock, "the non-revealer's full lock went to the provider");
+  assert.equal((await read("registry", "owed", [SINK])) - owedSink, lock, "the non-revealer's full lock went to the burn sink");
+  assert.equal(await read("registry", "owed", [accts.A]), owedA, "the provider gets nothing from a non-reveal slash");
   assert.equal(stakeBefore - (await read("registry", "stakeOf", [killed]))[0], lock, "the killed verifier lost its lock");
   const vo = (await eventsSince(0n, "VerifierOutcome")).find((e) => e.args.roundId === sub.round1 && getAddress(e.args.verifier) === killed);
   assert.equal(Number(vo.args.outcome), 3, "ledger records NON_REVEAL");
@@ -358,7 +362,7 @@ test("X5: a verifier killed before reveal is slashed to the provider; the round 
 test("X6: escrow and registry conservation hold at the end", async () => {
   // Let every worker finish what is due (withdrawals, keeper calls).
   await new Promise((r) => setTimeout(r, 1500));
-  const everyone = [...new Set([accts.buyer, accts.A, accts.B, ...accts.verifiers, dev(11).address, node.accounts[0]].map((a) => getAddress(a)))];
+  const everyone = [...new Set([accts.buyer, accts.A, accts.B, ...accts.verifiers, dev(11).address, node.accounts[0], SINK].map((a) => getAddress(a)))];
   const sum = async (role, fn) => {
     let t = 0n;
     for (const a of everyone) t += BigInt(await read(role, fn, [a]));

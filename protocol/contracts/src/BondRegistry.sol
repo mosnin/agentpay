@@ -81,7 +81,6 @@ contract BondRegistry is IBondRegistry {
     error InsufficientLocked();
     error NotReady();
     error NothingOwed();
-    error PoolFull();
     error TransferFailed();
     error Reentrancy();
     error BadRecipient();
@@ -375,16 +374,40 @@ contract BondRegistry is IBondRegistry {
     // Internals
     // ------------------------------------------------------------------
 
-    /// Keeps verifiers[] equal to the set of members with the VERIFIER role
-    /// and stake >= minVerifierStake.
+    /// Keeps verifiers[] a subset of the members with the VERIFIER role and
+    /// stake >= minVerifierStake. While the list has room every such member is
+    /// listed. When it is full, a newly eligible member replaces the listed
+    /// verifier with the lowest stake if its own stake is strictly higher, and
+    /// otherwise stays unlisted (it can retry with addStake). Listing never
+    /// reverts, so a full list cannot block register or addStake (README
+    /// Deviations, "Verifier list eviction").
     function _syncVerifier(address a) internal {
         Member storage m = members[a];
         bool eligible = (m.roles & PassTypes.ROLE_VERIFIER) != 0 && m.stake >= minVerifierStake;
         uint32 idx = m.verifierIndexPlus1;
         if (eligible && idx == 0) {
-            if (verifiers.length >= maxVerifiers) revert PoolFull();
-            verifiers.push(a);
-            m.verifierIndexPlus1 = uint32(verifiers.length);
+            uint256 len = verifiers.length;
+            if (len < maxVerifiers) {
+                verifiers.push(a);
+                m.verifierIndexPlus1 = uint32(len + 1);
+                emit VerifierListed(a);
+                return;
+            }
+            uint256 low;
+            uint256 lowStake = type(uint256).max;
+            for (uint256 i; i < len; ++i) {
+                uint256 st = members[verifiers[i]].stake;
+                if (st < lowStake) {
+                    lowStake = st;
+                    low = i;
+                }
+            }
+            if (m.stake <= lowStake) return;
+            address out = verifiers[low];
+            members[out].verifierIndexPlus1 = 0;
+            emit VerifierDelisted(out);
+            verifiers[low] = a;
+            m.verifierIndexPlus1 = uint32(low + 1);
             emit VerifierListed(a);
         } else if (!eligible && idx != 0) {
             uint256 last = verifiers.length - 1;

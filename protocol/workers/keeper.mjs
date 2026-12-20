@@ -7,7 +7,8 @@
 // reads; the keeper keeps no state of its own beyond "already terminal" sets.
 //
 // Due conditions (spec, protocol lifecycle; PassEscrow and VerifierPanel):
-//   panel  draw(r)            Pending, anchor < block.number <= anchor + 256
+//   panel  draw(r, snapshot)  Pending, anchor < block.number <= anchor + 256 (snapshot
+//                             from the round's latest DrawSnapshot event)
 //          reanchor(r)        Pending, block.number > anchor + 256
 //          abandon(r)         Pending, now > createdAt + drawTimeout
 //   escrow tallyBaseline(j)   Baseline, baseline round NoPool or Voting past revealEnd
@@ -23,6 +24,7 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { LogFollower, loop } from "./lib/wake.mjs";
+import { drawArgsFromEvents } from "../sdk/contracts.mjs";
 import { createSender } from "./lib/tx.mjs";
 import {
   accountFromKeyEnv, assertLocalChain, chainNow, contractHandles, loadAbis, loadNetwork, makeClients, makeLogger,
@@ -84,8 +86,9 @@ export async function keeperPass({ publicClient: pc, sender, c, events, state, l
   const call = async (role, functionName, args, why) => {
     const r = await sender.trySend({ address: c[role].address, abi: c[role].abi, functionName, args });
     if (r) {
-      sent.push(`${functionName}(${args.join(",")})`);
-      log(`${functionName}(${args.join(",")}) ${why}`);
+      const shown = functionName === "draw" ? String(args[0]) : args.join(",");
+      sent.push(`${functionName}(${shown})`);
+      log(`${functionName}(${shown}) ${why}`);
     }
     return r;
   };
@@ -105,8 +108,11 @@ export async function keeperPass({ publicClient: pc, sender, c, events, state, l
     const params = await read(pc, c.panel, "roundParams", [id]);
     const createdAt = BigInt(params[5]);
     if (now > createdAt + state.consts.drawTimeout) await call("panel", "abandon", [id], "(draw timeout)");
-    else if (block > anchor && block <= anchor + BLOCKHASH_WINDOW) await call("panel", "draw", [id], "(anchor mined)");
-    else if (block > anchor + BLOCKHASH_WINDOW) await call("panel", "reanchor", [id], "(anchor blockhash expired)");
+    // The tx lands in block + 1: draw needs anchor < block + 1 <= anchor + 256.
+    else if (block >= anchor && block + 1n <= anchor + BLOCKHASH_WINDOW) {
+      const args = drawArgsFromEvents(events, id);
+      if (args) await call("panel", "draw", args, "(anchor mined)");
+    } else if (block + 1n > anchor + BLOCKHASH_WINDOW) await call("panel", "reanchor", [id], "(anchor blockhash expired)");
   }
 
   // Jobs.

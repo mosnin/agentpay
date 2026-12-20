@@ -11,15 +11,27 @@
 //      from `git apply --numstat -z` (plus the diff headers, as a second
 //      source) matches terms.protectedGlobs or escapes the tree, or when
 //      `git apply --check` fails; then `git apply`;
-//   3. writes the hidden bundle (if supplied AND it matches
-//      terms.hiddenTests.hash) into the checkout;
-//   4. runs every terms.setup argv once, then terms.test.argv `terms.runs`
-//      times (plus the hidden argv each run), each with spawn (no shell), an
-//      argv array, an environment stripped to PATH, HOME (a temp dir) and
-//      PASSPAY_RUN_INDEX, and a timeout of terms.timeoutSec that kills the
-//      whole process group;
+//   3. runs every terms.setup argv once, then terms.test.argv `terms.runs`
+//      times in that checkout, each with spawn (no shell), an argv array, an
+//      environment stripped to PATH, HOME (a temp dir) and PASSPAY_RUN_INDEX,
+//      and a timeout of terms.timeoutSec that kills the whole process group.
+//      The hidden tests are NOT in this tree, so patched code running in the
+//      public runs can neither read nor rewrite them;
+//   4. when a hidden bundle is supplied AND matches terms.hiddenTests.hash:
+//      a second, fresh checkout with the patch applied and setup run, then
+//      the hidden files are written into it with symlink-safe writes
+//      (lstat on every path component, O_CREAT|O_EXCL|O_NOFOLLOW, mode 0444)
+//      and the hidden argv runs `terms.runs` times. Before and after every
+//      hidden run the files are re-checked; any change is a FAIL
+//      (hidden_tampered). runner-docker also bind-mounts each hidden file
+//      read-only. A hidden path that collides with something the patch
+//      created is a FAIL (hidden_path_conflict); one that collides with the
+//      repository itself counts as a mismatched bundle;
 //   5. parses per-test status from TAP (node --test --test-reporter=tap) and
-//      the exit code.
+//      the exit code. A hidden run passes only with at least one named test
+//      and no file-level entry for a hidden file (node --test reports a file
+//      that exits before registering tests as a passing file-level entry).
+//      Hidden-run output is never copied into the logs, only the statuses.
 // Verdict: FLAKY when the runs disagree; FAIL when every run fails or the patch
 // is rejected; PASS_PUBLIC_ONLY when the terms commit to hidden tests that were
 // absent or mismatched and every public run passed; PASS otherwise. A baseline
@@ -178,6 +190,66 @@ export function parseNumstatZ(out) {
   return paths;
 }
 
+/** True when a TAP entry name is node's file-level entry for one of `files`. */
+export function isFileLevelEntry(name, files) {
+  const n = String(name).replace(/\\/g, "/");
+  return files.some((f) => n === f || n.endsWith(`/${f}`) || n === path.basename(f));
+}
+
+/**
+ * Write hidden files under `root` without following any symlink. Returns
+ * {ok:true} or {ok:false, conflict:<repo-relative path that blocked it>}.
+ * @param {string} root
+ * @param {Record<string,string>} files repo-relative path -> content
+ */
+export function writeHiddenFiles(root, files) {
+  for (const [p, content] of Object.entries(files)) {
+    const parts = p.split("/");
+    let cur = root;
+    for (let i = 0; i < parts.length - 1; i++) {
+      cur = path.join(cur, parts[i]);
+      let st = null;
+      try {
+        st = fs.lstatSync(cur);
+      } catch {
+        fs.mkdirSync(cur, { mode: 0o755 });
+        continue;
+      }
+      if (!st.isDirectory() || st.isSymbolicLink()) return { ok: false, conflict: parts.slice(0, i + 1).join("/") };
+    }
+    const abs = path.join(root, p);
+    let fd;
+    try {
+      fd = fs.openSync(abs, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW, 0o444);
+    } catch {
+      return { ok: false, conflict: p };
+    }
+    try {
+      fs.writeSync(fd, content);
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+  return { ok: true };
+}
+
+/** Null when every hidden file under `root` is a regular file with its content, else the first bad path. */
+export function checkHiddenFiles(root, files) {
+  for (const [p, content] of Object.entries(files)) {
+    const abs = path.join(root, p);
+    try {
+      const st = fs.lstatSync(abs);
+      if (!st.isFile()) return p;
+      if (fs.readFileSync(abs, "utf8") !== content) return p;
+      // No path component may have been swapped for a symlink.
+      if (fs.realpathSync(abs) !== path.join(fs.realpathSync(root), p)) return p;
+    } catch {
+      return p;
+    }
+  }
+  return null;
+}
+
 function fail(reason, detail, extra = {}) {
   return { verdict: VERDICT.FAIL, verdictName: "FAIL", reason, detail, runs: [], ...extra };
 }
@@ -214,14 +286,30 @@ export async function runWith(exec, opts) {
     return res;
   };
 
+  /** Clone src into dir and check out commit; null or a failure result. */
+  const checkout = async (dir) => {
+    let r = await git(["-c", "protocol.ext.allow=never", "clone", "--quiet", "--no-hardlinks", "--no-checkout", "--", src, dir], tmp);
+    if (r.code !== 0) return fail("clone_failed", r.stderr.trim());
+    r = await git(["-c", "advice.detachedHead=false", "checkout", "--quiet", "--detach", commit], dir);
+    if (r.code !== 0) return fail("checkout_failed", r.stderr.trim());
+    r = await git(["rev-parse", "HEAD"], dir);
+    if (r.stdout.trim() !== commit) return fail("checkout_failed", `HEAD is ${r.stdout.trim()}`);
+    return null;
+  };
+  const runSetup = async (dir, tag) => {
+    for (const [i, argv] of (terms.setup ?? []).entries()) {
+      const s = await exec(argv, { cwd: dir, env: strippedEnv(home), timeoutMs, phase: `${tag}setup ${i}` });
+      logs.push(`## ${tag}setup ${i}: ${JSON.stringify(argv)} exit=${s.code}${s.timedOut ? " TIMEOUT" : ""}`, s.stdout, s.stderr);
+      if (s.code !== 0) return fail("setup_failed", `${tag}setup ${i} exit ${s.code}${s.timedOut ? " (timeout)" : ""}`);
+    }
+    return null;
+  };
+
   try {
     if (!/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(commit)) return finish(fail("bad_commit", `commit ${commit} is not a full hex id`));
-    let r = await git(["-c", "protocol.ext.allow=never", "clone", "--quiet", "--no-hardlinks", "--no-checkout", "--", src, work], tmp);
-    if (r.code !== 0) return finish(fail("clone_failed", r.stderr.trim()));
-    r = await git(["-c", "advice.detachedHead=false", "checkout", "--quiet", "--detach", commit]);
-    if (r.code !== 0) return finish(fail("checkout_failed", r.stderr.trim()));
-    r = await git(["rev-parse", "HEAD"]);
-    if (r.stdout.trim() !== commit) return finish(fail("checkout_failed", `HEAD is ${r.stdout.trim()}`));
+    const co = await checkout(work);
+    if (co) return finish(co);
+    let r;
 
     if (!baseline) {
       const bytes = Buffer.byteLength(patch);
@@ -256,11 +344,6 @@ export async function runWith(exec, opts) {
       else {
         try {
           hidden = decodeBundle(hiddenBundle.bytes);
-          for (const [p, c] of Object.entries(hidden.files)) {
-            const abs = path.join(work, p);
-            fs.mkdirSync(path.dirname(abs), { recursive: true });
-            fs.writeFileSync(abs, c);
-          }
           hiddenState = "present";
         } catch (e) {
           hiddenState = "mismatch";
@@ -269,14 +352,10 @@ export async function runWith(exec, opts) {
         }
       }
     }
-    if (!baseline) logs.push(`# hidden tests: ${hiddenState}`);
 
-    for (const [i, argv] of (terms.setup ?? []).entries()) {
-      const s = await exec(argv, { cwd: work, env: strippedEnv(home), timeoutMs, phase: `setup ${i}` });
-      logs.push(`## setup ${i}: ${JSON.stringify(argv)} exit=${s.code}${s.timedOut ? " TIMEOUT" : ""}`, s.stdout, s.stderr);
-      if (s.code !== 0) return finish(fail("setup_failed", `setup ${i} exit ${s.code}${s.timedOut ? " (timeout)" : ""}`));
-    }
-
+    // Public runs: the hidden tests are not in this tree.
+    const sf = await runSetup(work, "");
+    if (sf) return finish(sf);
     const required = terms.test.requiredTests;
     const runResults = [];
     const runPass = [];
@@ -292,19 +371,60 @@ export async function runWith(exec, opts) {
         else if (tap[id]) statuses[id] = tap[id];
         else statuses[id] = anyTap || t.code !== 0 ? "missing" : "pass";
       }
-      let ok = required.every((id) => statuses[id] === "pass");
-      if (!baseline && hidden) {
-        const h = await exec(hidden.argv, { cwd: work, env, timeoutMs, phase: `hidden ${i}` });
-        logs.push(`## hidden ${i}: exit=${h.code}${h.timedOut ? " TIMEOUT" : ""}`, h.stdout, h.stderr);
-        const htap = parseTap(h.stdout);
-        const hv = Object.values(htap);
-        const hpass = !h.timedOut && h.code === 0 && hv.length > 0 && hv.every((s) => s === "pass" || s === "skip");
-        statuses[HIDDEN_ID] = h.timedOut ? "timeout" : hpass ? "pass" : "fail";
-        ok = ok && hpass;
-      }
       runResults.push(statuses);
-      runPass.push(ok);
+      runPass.push(required.every((id) => statuses[id] === "pass"));
     }
+
+    // Hidden runs: a fresh patched checkout, setup first, then the hidden
+    // files written symlink-safely and re-checked around every run.
+    if (hidden) {
+      const htree = path.join(tmp, "hidden-repo");
+      const hco = await checkout(htree);
+      if (hco) return finish(hco);
+      r = await git(["apply"], htree, patch);
+      if (r.code !== 0) return finish(fail("apply_failed", r.stderr.trim()));
+      const hsf = await runSetup(htree, "hidden-tree ");
+      if (hsf) return finish(hsf);
+      const wrote = writeHiddenFiles(htree, hidden.files);
+      if (!wrote.ok) {
+        // Blame the repository when the blocking path exists at the commit
+        // (a buyer error: the bundle counts as mismatched); otherwise the
+        // patch (or code it ran) created it, which is a FAIL.
+        const inRepo = (await git(["cat-file", "-e", `${commit}:${wrote.conflict}`], work)).code === 0;
+        logs.push(`# hidden path conflict at ${wrote.conflict} (${inRepo ? "in the repository" : "created by the patch"})`);
+        if (!inRepo) return finish(fail("hidden_path_conflict", `${wrote.conflict} was created by the patch`));
+        hiddenState = "mismatch";
+        hidden = null;
+      }
+      if (hidden) {
+        // Read-only copies for sandboxed runners to bind-mount over the tree.
+        const roDir = path.join(tmp, "hidden-ro");
+        fs.mkdirSync(roDir);
+        writeHiddenFiles(roDir, hidden.files);
+        const roFiles = Object.keys(hidden.files).map((p) => ({ host: path.join(roDir, p), rel: p }));
+        const hiddenTests = Object.keys(hidden.files);
+        for (let i = 0; i < runs; i++) {
+          const env = strippedEnv(home, { PASSPAY_RUN_INDEX: i });
+          const bad = checkHiddenFiles(htree, hidden.files);
+          if (bad) return finish(fail("hidden_tampered", `${bad} changed before hidden run ${i}`));
+          const h = await exec(hidden.argv, { cwd: htree, env, timeoutMs, phase: `hidden ${i}`, roFiles });
+          const after = checkHiddenFiles(htree, hidden.files);
+          if (after) return finish(fail("hidden_tampered", `${after} changed during hidden run ${i}`));
+          const htap = parseTap(h.stdout);
+          const names = Object.keys(htap);
+          const fileLevel = names.filter((n) => isFileLevelEntry(n, hiddenTests));
+          const hv = Object.values(htap);
+          const hpass = !h.timedOut && h.code === 0 && hv.length > 0 && fileLevel.length === 0 &&
+            hv.every((x) => x === "pass" || x === "skip");
+          // Statuses only: hidden-run output would leak the hidden tests.
+          logs.push(`## hidden ${i}: exit=${h.code}${h.timedOut ? " TIMEOUT" : ""} tests=${hv.length} pass=${hpass}` +
+            (fileLevel.length ? ` file-level entries=${fileLevel.length}` : ""));
+          runResults[i][HIDDEN_ID] = h.timedOut ? "timeout" : hpass ? "pass" : "fail";
+          runPass[i] = runPass[i] && hpass;
+        }
+      }
+    }
+    if (!baseline) logs.push(`# hidden tests: ${hiddenState}`);
 
     const allPass = runPass.every(Boolean);
     const nonePass = runPass.every((x) => !x);

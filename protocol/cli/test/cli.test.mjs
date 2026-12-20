@@ -148,6 +148,38 @@ test("decrypt refuses a job that is not completed, and withdraw with nothing owe
   noLeak(w);
 });
 
+test("R-offchain-07: post persists hidden-test secrets before sending, and a lost receipt is recoverable", async () => {
+  const hiddenArgs = (state, over = {}) =>
+    postArgs({ "--key-env": "BUYER_KEY", "--state": state, "--hidden": path.join(repo.dir, "test"), "--tests-bond": "1000000000000000", ...over });
+  const stateOf = (dir) => {
+    const files = fs.readdirSync(dir).filter((f) => f.endsWith(".json"));
+    assert.equal(files.length, 1);
+    return { file: path.join(dir, files[0]), st: JSON.parse(fs.readFileSync(path.join(dir, files[0]), "utf8")) };
+  };
+  // The send is refused after the secrets exist: they must already be on disk.
+  const crashDir = path.join(tmp, "buyer-crash");
+  const refused = await run(hiddenArgs(crashDir, { "--max-value": "1" }), { BUYER_KEY: KEY });
+  assert.notEqual(refused.code, 0, refused.all);
+  noLeak(refused);
+  const hash = /termsHash (0x[0-9a-f]{64})/.exec(refused.stdout)[1];
+  const { st } = stateOf(crashDir);
+  const saved = st.terms?.[hash];
+  assert.ok(saved?.hidden?.key && saved.hidden.salt && saved.hidden.cid, "salt, key and cid persisted before postJob");
+  // A real post, then the jobId link is lost (as if the receipt timed out).
+  const lostDir = path.join(tmp, "buyer-lost");
+  const ok = await run(hiddenArgs(lostDir), { BUYER_KEY: KEY });
+  assert.equal(ok.code, 0, ok.all);
+  const jobId = /jobId (\d+)/.exec(ok.stdout)[1];
+  const round = /baselineRound (\d+)/.exec(ok.stdout)[1];
+  const { file, st: st2 } = stateOf(lostDir);
+  delete st2.jobs[jobId];
+  fs.writeFileSync(file, JSON.stringify(st2));
+  const share = await run(["share-tests", round, "--network", networkFile, "--state", lostDir, "--store", path.join(tmp, "store"), "--key-env", "BUYER_KEY"], { BUYER_KEY: KEY });
+  assert.doesNotMatch(share.all, /no hidden-test secrets/, "secrets found through the onchain termsHash");
+  assert.match(share.all, /not Voting/);
+  assert.ok(stateOf(lostDir).st.jobs[jobId]?.hidden, "the jobId link is restored");
+});
+
 test("amount parsing", () => {
   assert.equal(parseAmount("123"), 123n);
   assert.equal(parseAmount("0.5eth"), 5n * 10n ** 17n);

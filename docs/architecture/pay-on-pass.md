@@ -13,7 +13,7 @@ This section is the honest summary. Read it first.
 1. Everything runs on local Anvil only. The contracts, the SDK, the reference workers and the dApp are exercised by tests that start a throwaway Anvil node on 127.0.0.1.
 2. Nothing is audited. There is no audit, no formal verification and no bug bounty. The contracts have no admin key, so a bug cannot be patched in place; the only remedy is a new deployment and a migration.
 3. Nothing is deployed or broadcast. No transaction has been signed for Base Sepolia, Base mainnet or any other public chain. The Base Sepolia profile in `protocol/dapp/public/network.json` has empty contract addresses and `deployed: false`, and the dApp refuses every write action for it.
-4. Demand is unproven. Bounty demand is real but anecdotal, and genuinely agentic payment volume is tiny. Early jobs will be project funded, and those must be reported separately from independent demand.
+4. Demand is unproven. Baseline rounds cannot be appealed, so a lazy always FAIL baseline voter is not punished (see Known issues in protocol/README.md). Bounty demand is real but anecdotal, and genuinely agentic payment volume is tiny. Early jobs will be project funded, and those must be reported separately from independent demand.
 5. Kill criterion. If there are fewer than 10 independently funded completed jobs within 60 days of a public testnet launch (with any faucet incentives disclosed), stop pushing the bounty product and pivot to selling the verifier pool and the reputation read as an oracle ("should I pay this agent?").
 
 Metrics to report separately once a public testnet exists: jobs funded and paid by wallets that are not project wallets; project funded jobs; gross reward volume; cost per accepted patch (verifier fees plus gas); and the share of passes that are later appealed and overturned.
@@ -80,20 +80,21 @@ Per deployment (constructor arguments, immutable) and per job (bounded onchain).
 | --- | --- | --- |
 | Committee | n = 3, k = 2 | k identical revealed verdicts decide |
 | Appeal committee | n = 5, k = 4 | disjoint from round 1 members and the parties |
-| DRAW_DELAY | 2 blocks | the draw seed is a future blockhash |
+| DRAW_DELAY | 2 blocks | the draw seed is a future blockhash; the candidate list is snapshotted when the round opens |
 | Draw timeout | 1 day | an undrawn round can be abandoned (NO_POOL) |
 | minPool | 5 distinct eligible operators | fewer means NO_POOL and full fee refunds |
+| Appeal reserve | 5 | a round 1 submission round needs n + max(reserve, minPool) = 8 distinct operators, so an appeal always has a disjoint pool |
 | minVerifierStake, minProviderStake | 0.01 ETH | per deployment |
 | minLock | 0.001 ETH | lock per seat is max(minLock, ceil(reward / k)) |
 | Exposure cap | 5 x stake + 0.5 x earned | must be at least the reward to submit |
-| maxLiveSubs | 8 | live submissions per job |
-| maxVerifiers | 128 | bounds the draw loop |
+| maxLiveSubs | 8 | live submissions per job, at most one per provider address |
+| maxVerifiers | 128 | bounds the draw loop; when full, a higher stake evicts the lowest listed verifier |
 | CANCEL_COOLDOWN | 48 hours | submissions are honored during the cooldown |
 | HIDDEN_REVEAL_WINDOW | 3 days | after completion, else the tests bond is forfeited |
 | UNBOND_DELAY | 7 days | only free stake can unbond |
 | Commit and reveal windows | each 600 s to 3 days | per job |
 | Challenge window (also the Fail appeal window) | 1 hour to 7 days | per job |
-| Claim window | 1 hour to 7 days | per job |
+| Claim window | 1 hour to 7 days | per job; restarts when the submission becomes the head of the claim queue |
 | Deadline | at most now + 60 days, at least now + commit + reveal + 1 hour | per job |
 | Worst case lifetime of one submission | about 23 days | 2 x (draw timeout + commit + reveal) + challenge + claim |
 
@@ -109,11 +110,11 @@ Fair exchange. The provider encrypts the diff under a fresh 32 byte key K, pins 
 
 Hidden tests (optional). The buyer commits `keccak256(abi.encode(salt, sha256(bundle)))` and posts a tests bond. After each draw the controller seals the bundle key to the members (the dApp seals a JCS envelope with the salt, the bundle sha256, the key and the CID of the encrypted bundle). A missing or mismatched bundle makes verifiers vote PASS_PUBLIC_ONLY and the tests bond goes to the provider. After completion the buyer reveals the bundle within 3 days or forfeits the tests bond. Every drawn committee sees the bundle, so leakage grows with the number of submissions; this is a stated v1 limit.
 
-Committee selection. The seed is the blockhash of a block DRAW_DELAY blocks after the round opened, drawn in a separate transaction. Sampling is without replacement and weighted by free stake, so splitting one bankroll over many addresses does not raise the draw probability. A committee holds at most one member per operator; addresses linked to the same Relay owner are one operator. The payer, controller, refundTo, the provider and their operators are excluded, and an appeal also excludes the round 1 members.
+Committee selection. When a round opens (or is reanchored) the panel takes a snapshot of the verifier list with each verifier's free stake and operator, stores its hash and emits it in a DrawSnapshot event. The seed is the blockhash of a block DRAW_DELAY blocks later, and the draw runs in a separate transaction that passes the snapshot back; the panel checks it against the stored hash. Weights and operators come only from the snapshot, so nothing done after the round opened can steer the draw. Sampling is without replacement and weighted by free stake, so splitting one bankroll over many addresses does not raise the draw probability. A committee holds at most one member per operator; addresses linked to the same Relay owner are one operator. The payer, controller, refundTo and the provider are excluded both by operator and by address, and an appeal also excludes the round 1 members by address and by the operators recorded at their draw. A round 1 submission round draws only when enough operators remain for a disjoint appeal.
 
 Voting. Commit and reveal both happen onchain. The commit binds the round id, the member address, the verdict, the result hash and a salt. Agreement is required on the verdict value only (PASS, FAIL, PASS_PUBLIC_ONLY or FLAKY), since logs differ.
 
-Slashing covers only objective faults. A member who does not reveal loses its full lock to the payer of that round. A round 1 majority that a disjoint 4 of 5 appeal overturns with a definite opposite verdict loses its full lock to the appellant. The honest minority is never slashed, and FLAKY and NO_QUORUM never slash anyone who revealed.
+Slashing covers only objective faults. A member who does not reveal loses its full lock to a burn sink (0x...dEaD), never to a party, so a party gains nothing by making verifiers abstain. A verifier that cannot fetch or match the terms by the commit margin votes FLAKY rather than abstaining. A round 1 majority that a disjoint 4 of 5 appeal overturns with a definite opposite verdict pays the appellant restitution capped at the appeal fees (5 seat fees), split over the majority members; the rest of each lock is released. Overturning a round is therefore never a profit for the appellant, which removes the incentive to withhold the key or the hidden tests in round 1 and win them back on appeal. In an appeal of a PASS_PUBLIC_ONLY verdict verifiers ignore hidden tests shared only for the appeal. The honest minority is never slashed, and FLAKY and NO_QUORUM never slash anyone who revealed.
 
 Appeal. Exactly one bonded appeal round, final. A NO_QUORUM, FLAKY or NO_POOL appeal keeps the status quo and returns the bond. There is no admin, arbiter or jury key.
 
@@ -121,7 +122,7 @@ Appeal. Exactly one bonded appeal round, final. A NO_QUORUM, FLAKY or NO_POOL ap
 
 | Attack | Defence or cost | Residual |
 | --- | --- | --- |
-| Submission spam | 3 seat fees plus a claim bond per attempt; at most 8 live submissions | none |
+| Submission spam | 3 seat fees plus a claim bond per attempt; at most 8 live submissions and one live submission per provider address; a later passing submission gets a full claim window once it reaches the head | several funded provider addresses can still hold the 8 slots |
 | Buyer posts a test that already passes, or a flaky one | the baseline returns BadJob; the buyer loses the baseline fees; BAD_JOB is recorded | none |
 | Buyer posts an impossible test | providers can run the public tests first; they only lose fees they chose to pay | wasted provider compute |
 | Buyer withholds the hidden tests | PASS_PUBLIC_ONLY; the tests bond goes to the provider | none |
@@ -129,14 +130,19 @@ Appeal. Exactly one bonded appeal round, final. A NO_QUORUM, FLAKY or NO_POOL ap
 | Buyer cancels to dodge payment | 48 hour cooldown, and no cancel while any submission is live or passed | none |
 | Provider passes and withholds the key | the claim bond goes to the buyer and the job reopens | the buyer's delay |
 | Provider copies another patch | patches stay encrypted until claim; K is public only after Completed | none |
-| Colluding majority false PASSes a bad patch | the buyer appeals; an overturn slashes the colluders' full locks (at least the reward) to the buyer | a cartel that holds most of the stake weighted pool and can also win the 4 of 5 appeal |
-| Colluding majority false FAILs and leaks the patch | the provider appeals; an overturn slashes them to the provider; claim priority protects the earlier submission | the colluders saw the patch early |
+| Colluding majority false PASSes a bad patch | the buyer appeals; an overturn pays the buyer back the appeal fees from the colluders' locks and records VREP_OVERTURNED against them | the slash no longer covers the reward; a cartel that holds most of the stake weighted pool and can also win the 4 of 5 appeal |
+| Colluding majority false FAILs and leaks the patch | the provider appeals; an overturn pays the provider back the appeal fees; claim priority protects the earlier submission | the colluders saw the patch early |
+| Party withholds its own round 1 input, then appeals to slash honest verifiers | restitution is capped at the appeal fees, so the attack costs the appeal bond risk and gains nothing | none |
+| Buyer posts unusable terms so verifiers abstain | verifiers vote FLAKY at the margin; non-reveal slashes go to a burn sink | the buyer loses its baseline fees |
+| Lazy baseline voter always votes FAIL | none onchain; baselines cannot be appealed | known issue, a v2 item |
 | Sybil split stake | stake weighting makes splitting neutral; linked identities are one operator | unlinked addresses can hold several seats in proportion to stake |
-| Seed grinding | future blockhash, separate draw transaction | sequencer influence on Base; a VRF is a v2 item |
+| Seed grinding | future blockhash, separate draw transaction, candidate snapshot fixed when the round opens | sequencer influence on Base; a VRF is a v2 item |
 | Reentrancy, reverting or blocklisted recipients | nonReentrant, checks then effects then interactions, pull payments, withdraw to any address | none known; tested |
 | Fee on transfer or rebasing tokens | one asset per deployment and an exact balance delta check | none known; tested |
 | Relay route reverts | try and catch restores the owed balance and emits RouteFailed | none known; tested |
 | Unbounded loops | at most 128 listed verifiers; maxLiveSubs caps the claim scan | none known |
+| Verifier list squatting | a full list evicts the lowest stake for a higher one, and never reverts addStake | eviction costs stake, not time |
+| Malicious terms attack the verifier host | strict image reference pattern; hidden tests written without following symlinks, read only, checked for tampering, in a fresh tree; providers do not pre-run on runner-local by default | runner-local is not a sandbox; production needs runner-docker |
 
 Payment safety invariant, asserted after every contract test: the escrow balance equals owed balances plus open rewards plus held tests bonds plus unsettled seat fees plus held claim and appeal bonds; the registry balance equals stake plus unbonding plus owed slash proceeds; both reach zero after every party withdraws and unbonds.
 
@@ -165,7 +171,7 @@ The score is computed offchain, deterministically, from ReputationLedger events 
 
 ## Static dApp and hosting
 
-The dApp in `protocol/dapp` is a static Vite and React build with a hash router and `base: "./"`, so it works from any gateway path. Reads go only to the RPC endpoints and IPFS gateways named in `network.json`, or to replacements the user enters in Settings (kept in localStorage). RPC endpoints are admitted only after they prove they serve the pinned deployment (chain id, deployment block hash, runtime code hashes). The wallet is an injected EIP-1193 provider only; every write is simulated first, then signed in the wallet. A vendored copy of agenteconomy `src/release-origin.js` refuses wallet use on shared gateway path origins and sends the user to the CID subdomain instead.
+The dApp in `protocol/dapp` is a static Vite and React build with a hash router and `base: "./"`, so it works from any gateway path. Reads go only to the RPC endpoints and IPFS gateways named in `network.json`, or to replacements the user enters in Settings (kept in localStorage, or in page memory only on a shared gateway origin, where the event cache is also kept in memory only because other pages on that origin could write its storage). Every endpoint, including those of an imported deployment, must be HTTPS or loopback HTTP with no credentials, and a Kubo RPC URL must end in /api/v0. RPC endpoints are admitted only after they prove they serve the pinned deployment (chain id, deployment block hash, runtime code hashes). The wallet is an injected EIP-1193 provider only; every write is simulated first, then signed in the wallet. A vendored copy of agenteconomy `src/release-origin.js` refuses wallet use on shared gateway path origins and sends the user to the CID subdomain instead.
 
 `npm run dapp:build` runs the build and `protocol/dapp/scripts/check-dist.mjs`, which fails unless index.html references assets only through relative `./` paths, there is exactly one JS and one CSS file, the string `/api/` appears nowhere, and every http(s) origin in the bundle is declared in network.json or is a namespace identifier on a short allowlist. `npm run dapp:package` writes `protocol/release/ipfs.json` with the sha256 of every built file. It packs a CAR and records a CID only when ipfs-car can be imported and the unpacked CAR byte matches the build; ipfs-car is not installed in this repository, so it prints `CAR step skipped: ipfs-car not installed` and writes no CID. It never invents one.
 

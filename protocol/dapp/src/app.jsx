@@ -3,7 +3,8 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { href, parseHash } from "./router.mjs";
 import { effectiveProfile, parseNetworkFile, readGate, writeGate } from "./lib/network.mjs";
-import { loadSettings, saveSettings } from "./lib/settings.mjs";
+import { isSharedOrigin, loadSettings, saveSettings, settingsStorage } from "./lib/settings.mjs";
+import { setCachePersistence } from "./lib/cache.mjs";
 import { loadState, readClient } from "./lib/data.mjs";
 import { ROLE_ABI } from "./lib/abis.mjs";
 import { connect as connectWallet, ensureAllowance, errorText, injected, sendWrite, valueFor, walletOriginCheck } from "./lib/wallet.mjs";
@@ -18,6 +19,12 @@ import { Agent } from "./pages/Agent.jsx";
 import { Verifiers } from "./pages/Verifiers.jsx";
 import { Withdraw } from "./pages/Withdraw.jsx";
 import { Settings } from "./pages/Settings.jsx";
+
+// On a shared gateway origin other pages can write this origin's storage, so
+// settings and the event cache live in page memory only (rescans every load).
+const SHARED_ORIGIN = isSharedOrigin(window.location);
+setCachePersistence(!SHARED_ORIGIN);
+const STORAGE = settingsStorage(window.location, window.localStorage);
 
 const AppCtx = createContext(null);
 export const useApp = () => useContext(AppCtx);
@@ -44,7 +51,7 @@ export function App() {
   const route = useRoute();
   const [file, setFile] = useState(null);
   const [fileError, setFileError] = useState("");
-  const [settings, setSettingsState] = useState(() => loadSettings(window.localStorage));
+  const [settings, setSettingsState] = useState(() => loadSettings(STORAGE));
   const [data, setData] = useState({ state: null, head: null, error: "", loading: false, progress: "" });
   const [account, setAccount] = useState("");
   const [walletError, setWalletError] = useState("");
@@ -59,7 +66,7 @@ export function App() {
 
   const setSettings = useCallback((s) => {
     setSettingsState(s);
-    saveSettings(window.localStorage, s);
+    saveSettings(STORAGE, s);
   }, []);
 
   const profile = useMemo(() => (file ? effectiveProfile(file, settings) : null), [file, settings]);
@@ -137,7 +144,7 @@ export function App() {
     [client, profile],
   );
 
-  const ctx = { route, file, profile, settings, setSettings, rgate, wgate, client, data, refresh, account, connect, write, read };
+  const ctx = { route, file, profile, settings, setSettings, sharedOrigin: SHARED_ORIGIN, rgate, wgate, client, data, refresh, account, connect, write, read };
   const page = (() => {
     switch (route.name) {
       case "jobs":

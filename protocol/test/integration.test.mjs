@@ -7,8 +7,9 @@
 //
 // I1 happy path, then withdrawToRelay raises Relay credit and AgentInference
 //    available by the owner's split.
-// I2 a buyer appeal overturned 4 of 5: R1 majority locks are slashed to the
-//    buyer in the registry ledger and the job stays Open.
+// I2 a buyer appeal overturned 4 of 5: the R1 majority pays the buyer its
+//    appeal fees (capped restitution, README Deviations) in the registry
+//    ledger, the rest of its locks is released, and the job stays Open.
 // I3 a RevertingSink deployment: withdrawToRelay restores owed.
 // I4 non-reveal slash and NO_QUORUM refunds end to end.
 // I5 conservation on escrow, registry and grants at every step, and every
@@ -35,6 +36,10 @@ import {
 } from "../scripts/deploy.mjs";
 import { commitHash, newSalt, VERDICT, OUTCOME } from "../sdk/verdict.mjs";
 import { keyCommit, newKey } from "../sdk/seal.mjs";
+import { drawArgs } from "../sdk/contracts.mjs";
+
+// Non-reveal slashes go to the panel's unspendable sink (README Deviations).
+const SINK = "0x000000000000000000000000000000000000dEaD";
 import { agentBalances, createAgent, deployRelayStack, jobCost, jobParams } from "./lib/relay.mjs";
 
 const N_VERIFIERS = 8;
@@ -129,7 +134,7 @@ async function setup({ revertingSink = false } = {}) {
  */
 async function vote(ctx, roundId, plan, expectN = 3) {
   await node.mine(3);
-  await node.write(acct.keeper, { ...ctx.panel, functionName: "draw", args: [roundId] });
+  await node.write(acct.keeper, { ...ctx.panel, functionName: "draw", args: await drawArgs(node.publicClient, ctx.panel, roundId) });
   const info = await rd(ctx.panel, "roundInfo", [roundId]);
   assert.equal(info[0], 1, "round is Voting after draw");
   const members = info[5].map((m) => getAddress(m));
@@ -251,6 +256,7 @@ async function conserveAll(ctx, label) {
     assert.ok(m[6] <= m[5], `${label}: locked <= stake for ${a}`);
     owed += await rd(ctx.registry, "owed", [a]);
   }
+  owed += await rd(ctx.registry, "owed", [SINK]);
   assert.equal(await rd(ctx.registry, "totalStake"), stake, `${label}: registry totalStake`);
   assert.equal(await rd(ctx.registry, "totalUnbonding"), unbonding, `${label}: registry totalUnbonding`);
   assert.equal(await rd(ctx.registry, "totalOwed"), owed, `${label}: registry totalOwed`);
@@ -319,7 +325,7 @@ test("I1 happy path, then withdrawToRelay funds the provider's Relay agent by it
   await assert.rejects(node.write(acct.provider, { ...ctx.escrow, functionName: "withdrawToRelay" }), /NothingOwed/);
 });
 
-test("I2 a buyer appeal overturned 4 of 5 slashes the R1 majority to the buyer; the job stays Open", async () => {
+test("I2 a buyer appeal overturned 4 of 5 makes the R1 majority repay the appeal fees to the buyer; the job stays Open", async () => {
   const ctx = await setup();
   const { jobId, p } = await postOpenJob(ctx);
   const { subId, round1 } = await submit(ctx, jobId, p);
@@ -344,11 +350,14 @@ test("I2 a buyer appeal overturned 4 of 5 slashes the R1 majority to the buyer; 
   assert.equal(ev.args.outcome, OUTCOME.FAIL);
   assert.equal(ev.args.overturned, true);
 
-  // The R1 majority lost its full locks to the buyer in the registry ledger.
-  assert.equal(await rd(ctx.registry, "owed", [acct.buyer]), 3n * lockR1);
+  // The R1 majority repays the appeal fees (split over its 3 seats) to the
+  // buyer in the registry ledger; the rest of each lock is released.
+  const per = (5n * p.verifierFee) / 3n;
+  assert.ok(per < lockR1);
+  assert.equal(await rd(ctx.registry, "owed", [acct.buyer]), 3n * per);
   for (const m of r1.members) {
     const [stake, locked] = await rd(ctx.registry, "stakeOf", [m]);
-    assert.equal(stake, stakeBefore[m] - lockR1, `R1 member ${m} slashed`);
+    assert.equal(stake, stakeBefore[m] - per, `R1 member ${m} slashed its share`);
     assert.equal(locked, 0n);
   }
   for (const m of r2.members) assert.equal((await rd(ctx.registry, "stakeOf", [m]))[1], 0n, "R2 locks released");
@@ -362,7 +371,7 @@ test("I2 a buyer appeal overturned 4 of 5 slashes the R1 majority to the buyer; 
   // The buyer withdraws the slash proceeds from the registry.
   const b0 = await bal(acct.keeper);
   await node.write(acct.buyer, { ...ctx.registry, functionName: "withdraw", args: [acct.keeper] });
-  assert.equal((await bal(acct.keeper)) - b0, 3n * lockR1);
+  assert.equal((await bal(acct.keeper)) - b0, 3n * per);
   await conserveAll(ctx, "I2 after registry withdraw");
 });
 
@@ -417,9 +426,11 @@ test("I4 a non-revealer is slashed and NO_QUORUM refunds the provider end to end
   assert.equal((await rd(ctx.escrow, "owed", [silent])) - snap[silent].owed, 0n);
   const prov = getAddress(acct.provider);
   assert.equal((await rd(ctx.escrow, "owed", [prov])) - snap[prov].owed, p.verifierFee + p.claimBond);
-  // The non-revealer lost its whole seat lock to the round payer (the provider).
+  // The non-revealer lost its whole seat lock to the sink, not to the round
+  // payer (the provider).
   assert.equal((await rd(ctx.registry, "stakeOf", [silent]))[0], snap[silent].stake - lock);
-  assert.equal(await rd(ctx.registry, "owed", [prov]), lock);
+  assert.equal(await rd(ctx.registry, "owed", [prov]), 0n);
+  assert.equal(await rd(ctx.registry, "owed", [SINK]), lock);
   for (const m of r1.members) assert.equal((await rd(ctx.registry, "stakeOf", [m]))[1], 0n, "all locks released");
   assert.equal((await rd(ctx.escrow, "job", [jobId])).status, JOB.Open, "the job stays Open");
   assert.equal(await rd(ctx.escrow, "capOf", [prov]) > 0n, true);
@@ -452,7 +463,7 @@ test("I5 conservation at every step of a grant-funded job, and everything drains
   await baselineFail(ctx, jobId);
   await conserveAll(ctx, "I5 baseline FAIL");
 
-  // Two PASS reveals and one silent member: PASS with a slash to the provider.
+  // Two PASS reveals and one silent member: PASS with a slash to the sink.
   const { subId, K, round1 } = await submit(ctx, jobId, p);
   await conserveAll(ctx, "I5 submitted");
   const plan = [VERDICT.PASS, VERDICT.PASS, "silent"];
@@ -493,11 +504,15 @@ test("I5 conservation at every step of a grant-funded job, and everything drains
   }
   await conserveAll(ctx, "I5 unbonded");
 
-  for (const [name, c] of Object.entries({ escrow: ctx.escrow, registry: ctx.registry, grants: ctx.grants, sink: ctx.sink }))
+  // The registry keeps only the burned non-reveal slash owed to the sink.
+  const burned = await rd(ctx.registry, "owed", [SINK]);
+  assert.ok(burned > 0n, "the silent member's lock was burned");
+  for (const [name, c] of Object.entries({ escrow: ctx.escrow, grants: ctx.grants, sink: ctx.sink }))
     assert.equal(await bal(c.address), 0n, `${name} holds nothing after everyone withdrew and unbonded`);
+  assert.equal(await bal(ctx.registry.address), burned, "registry holds only the burned sink balance");
   assert.equal(await rd(ctx.registry, "totalStake"), 0n);
   assert.equal(await rd(ctx.registry, "totalUnbonding"), 0n);
-  assert.equal(await rd(ctx.registry, "totalOwed"), 0n);
+  assert.equal(await rd(ctx.registry, "totalOwed"), burned);
   assert.equal(await rd(ctx.grants, "totalRemaining"), 0n);
   assert.equal(await rd(ctx.grants, "totalOwed"), 0n);
 });

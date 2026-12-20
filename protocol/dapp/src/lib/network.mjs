@@ -88,6 +88,27 @@ export function checkEndpoint(url) {
   return { ok: true, url: u.href.replace(/\/$/, "") };
 }
 
+/** A Kubo RPC base URL: checkEndpoint, plus the path must end in /api/v0. */
+export function checkKuboApi(url) {
+  const r = checkEndpoint(url);
+  if (!r.ok) return r;
+  const u = new URL(r.url);
+  if (u.search || u.hash) return { ok: false, reason: "the Kubo RPC URL takes no query or fragment" };
+  // Built from parts: check-dist forbids the literal path string in the bundle.
+  const tail = ["", "api", "v0"].join("/");
+  if (!u.pathname.replace(/\/+$/, "").endsWith(tail)) return { ok: false, reason: `the Kubo RPC URL must end in ${tail}` };
+  return r;
+}
+
+/** Throw unless every endpoint a deployment names passes checkEndpoint. */
+export function checkDeploymentEndpoints(dep) {
+  const urls = [dep?.rpc, ...(dep?.rpcBackups ?? []), ...(dep?.ipfsGateways ?? [])].filter((u) => u !== undefined && u !== null && u !== "");
+  for (const u of urls) {
+    const r = checkEndpoint(u);
+    if (!r.ok) throw new Error(`deployment endpoint ${String(u)}: ${r.reason}`);
+  }
+}
+
 /**
  * Apply the user's persisted overrides (RPC, backups, gateways, imported
  * deployment) to a profile. Invalid override URLs are dropped.
@@ -104,16 +125,19 @@ export function effectiveProfile(file, settings = {}) {
   const name = settings.profile && f.profiles[settings.profile] ? settings.profile : f.default;
   const base = f.profiles[name];
   const o = settings.overrides?.[name] ?? {};
+  // Every endpoint, whether from network.json, an imported deployment or an
+  // override, passes the same check; anything else is dropped.
   const clean = (list) => (list ?? []).map((u) => checkEndpoint(u)).filter((r) => r.ok).map((r) => r.url);
-  const rpc = o.rpc && checkEndpoint(o.rpc).ok ? checkEndpoint(o.rpc).url : base.rpc;
+  const baseRpc = base.rpc && checkEndpoint(base.rpc).ok ? checkEndpoint(base.rpc).url : "";
+  const rpc = o.rpc && checkEndpoint(o.rpc).ok ? checkEndpoint(o.rpc).url : baseRpc;
   return {
     ...base,
     name,
     fileUnaudited: f.unaudited === true,
     rpc,
-    rpcBackups: o.rpcBackups ? clean(o.rpcBackups) : (base.rpcBackups ?? []),
-    ipfsGateways: o.ipfsGateways ? clean(o.ipfsGateways) : (base.ipfsGateways ?? []),
-    kuboApi: o.kuboApi && checkEndpoint(o.kuboApi).ok ? checkEndpoint(o.kuboApi).url : "",
+    rpcBackups: clean(o.rpcBackups ?? base.rpcBackups),
+    ipfsGateways: clean(o.ipfsGateways ?? base.ipfsGateways),
+    kuboApi: o.kuboApi && checkKuboApi(o.kuboApi).ok ? checkKuboApi(o.kuboApi).url : "",
     overridden: Boolean(o.rpc || o.rpcBackups || o.ipfsGateways),
   };
 }

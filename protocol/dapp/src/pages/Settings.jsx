@@ -1,9 +1,10 @@
 // #/settings Network profile, replaceable RPC endpoints and IPFS gateways, the
-// Kubo RPC URL for pinning, and an imported deployment. Stored in localStorage.
+// Kubo RPC URL for pinning, and an imported deployment. Stored in localStorage,
+// or in page memory only on a shared gateway origin.
 // UNAUDITED. TESTNET / LOCAL ANVIL ONLY.
 import { useState } from "react";
 import { useApp } from "../app.jsx";
-import { checkEndpoint, readGate, writeGate } from "../lib/network.mjs";
+import { checkEndpoint, checkKuboApi, readGate, writeGate } from "../lib/network.mjs";
 import { DEFAULT_SETTINGS, importDeployment, setOverride, urlList } from "../lib/settings.mjs";
 import { clearCache } from "../lib/cache.mjs";
 import { Button } from "../ui/Button.jsx";
@@ -11,7 +12,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "../ui/Card.jsx";
 import { JsonViewer } from "../ui/JsonViewer.jsx";
 
 export function Settings() {
-  const { file, profile, settings, setSettings, refresh } = useApp();
+  const { file, profile, settings, setSettings, refresh, sharedOrigin } = useApp();
   const o = settings.overrides?.[profile?.name] ?? {};
   const [rpc, setRpc] = useState(o.rpc ?? "");
   const [backups, setBackups] = useState((o.rpcBackups ?? []).join("\n"));
@@ -21,10 +22,13 @@ export function Settings() {
   const [msg, setMsg] = useState("");
   if (!file || !profile) return <p className="text-sm text-muted-foreground">Loading network.json</p>;
 
-  const bad = [rpc, ...urlList(backups), ...urlList(gateways), kubo].filter(Boolean).map((u) => [u, checkEndpoint(u)]).filter(([, r]) => !r.ok);
+  const bad = [
+    ...[rpc, ...urlList(backups), ...urlList(gateways)].filter(Boolean).map((u) => [u, checkEndpoint(u)]),
+    ...(kubo.trim() ? [[kubo, checkKuboApi(kubo)]] : []),
+  ].filter(([, r]) => !r.ok);
   function save() {
     setSettings(setOverride(settings, profile.name, { rpc: rpc.trim(), rpcBackups: urlList(backups), ipfsGateways: urlList(gateways), kuboApi: kubo.trim() }));
-    setMsg("Saved in this browser.");
+    setMsg(sharedOrigin ? "Saved for this page only: this is a shared gateway origin, so nothing is stored." : "Saved in this browser.");
   }
   function doImport() {
     try {
@@ -62,7 +66,7 @@ export function Settings() {
           <label><span className="label">Backup RPCs (one per line)</span><textarea className="field font-mono" rows={2} value={backups} onChange={(e) => setBackups(e.target.value)} /></label>
           <label><span className="label">IPFS gateways, path style (one per line)</span><textarea className="field font-mono" rows={2} value={gateways} onChange={(e) => setGateways(e.target.value)} /></label>
           <label>
-            <span className="label">Kubo RPC base URL for pinning (ends in api/v0; optional)</span>
+            <span className="label">Kubo RPC base URL for pinning (path must end in api/v0; optional)</span>
             <input className="field font-mono" value={kubo} onChange={(e) => setKubo(e.target.value)} />
           </label>
           {bad.length ? <ul className="text-xs text-destructive">{bad.map(([u, r]) => <li key={u}>{u}: {r.reason}</li>)}</ul> : null}

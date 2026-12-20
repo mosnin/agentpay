@@ -60,7 +60,7 @@ export const EVENTS = Object.freeze({
     "KeySet", "MetaSet", "Withdrawn",
   ],
   panel: [
-    "RoundOpened", "Drawn", "Reanchored", "NoPool", "VoteCommitted", "VoteRevealed", "Resolved",
+    "RoundOpened", "DrawSnapshot", "Drawn", "Reanchored", "NoPool", "VoteCommitted", "VoteRevealed", "Resolved",
     "ValidationRequested", "ValidationResponded",
   ],
   ledger: ["ProviderOutcome", "BuyerOutcome", "VerifierOutcome"],
@@ -292,4 +292,40 @@ export function parseEvents(receiptOrLogs, name, abiOrMap) {
   const logs = Array.isArray(receiptOrLogs) ? receiptOrLogs : receiptOrLogs.logs;
   const decoded = logs[0]?.eventName ? logs : decodeLogs(logs, abiOrMap);
   return decoded.filter((e) => e.eventName === name);
+}
+
+/**
+ * draw() arguments for a round from already decoded events: the round's
+ * latest DrawSnapshot (emitted by openRound and by every reanchor). The panel
+ * checks the snapshot's hash, so only the exact emitted arrays are accepted.
+ * @param {{ eventName: string, args: any }[]} events
+ * @param {bigint|number|string} roundId
+ * @returns {[bigint, string[], bigint[], string[]] | null}
+ */
+export function drawArgsFromEvents(events, roundId) {
+  const id = BigInt(roundId);
+  let last = null;
+  for (const e of events) if (e.eventName === "DrawSnapshot" && BigInt(e.args.roundId) === id) last = e.args;
+  return last ? [id, [...last.addrs], [...last.free].map(BigInt), [...last.ops]] : null;
+}
+
+/**
+ * draw() arguments for a round, read from the chain.
+ * @param {any} publicClient viem public client
+ * @param {{ address: string, abi: any[] }} panel
+ * @param {bigint|number|string} roundId
+ * @param {{ fromBlock?: bigint }} [o]
+ */
+export async function drawArgs(publicClient, panel, roundId, { fromBlock = 0n } = {}) {
+  const logs = await publicClient.getContractEvents({
+    address: panel.address,
+    abi: panel.abi,
+    eventName: "DrawSnapshot",
+    args: { roundId: BigInt(roundId) },
+    fromBlock,
+    toBlock: "latest",
+  });
+  const out = drawArgsFromEvents(logs.map((l) => ({ eventName: "DrawSnapshot", args: l.args })), roundId);
+  if (!out) throw new Error(`no DrawSnapshot event for round ${roundId}`);
+  return out;
 }

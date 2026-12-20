@@ -72,6 +72,7 @@ contract PassEscrow {
         bytes32 buyerOp; // operatorOf(controller) at post time, the ledger key
         bool testsSettled; // testsBond already paid out (or zero)
         uint32 scan; // claim-priority pointer: subs[0..scan) are terminal
+        uint64 scanAt; // latest time a sub in subs[0..scan) became terminal
     }
 
     struct Sub {
@@ -88,11 +89,14 @@ contract PassEscrow {
         uint64 claimDeadline;
         uint128 feesHeld; // seat fees of the currently unsettled round
         uint128 feesPaid; // fees the provider paid that were credited to verifiers
+        uint64 doneAt; // when the submission became terminal (0 while live)
     }
 
     mapping(uint256 => Job) internal jobs;
     mapping(uint256 => Sub) internal subs;
     mapping(uint256 => uint256) public roundJob; // panel roundId => jobId
+    // jobId => provider => has a live submission (one per provider per job).
+    mapping(uint256 => mapping(address => bool)) public liveSubOf;
     mapping(address => uint256) public owed;
     uint256 public jobCount;
     uint256 public subCount;
@@ -237,10 +241,13 @@ contract PassEscrow {
         j.status = PassTypes.JobStatus.Baseline;
         j.buyerOp = registry.operatorOf(j.controller);
 
-        bytes32[] memory ex = new bytes32[](3);
+        bytes32[] memory ex = new bytes32[](6);
         ex[0] = registry.operatorOf(msg.sender);
         ex[1] = j.buyerOp;
         ex[2] = registry.operatorOf(j.refundTo);
+        ex[3] = _b(msg.sender);
+        ex[4] = _b(j.controller);
+        ex[5] = _b(j.refundTo);
         uint256 r = panel.openRound(
             PassTypes.BASELINE_SUBREF_BASE + jobId,
             COMMITTEE_N,
@@ -250,7 +257,8 @@ contract PassEscrow {
             ex,
             0,
             w.commit,
-            w.reveal
+            w.reveal,
+            0
         );
         j.baselineRound = r;
         roundJob[r] = jobId;
@@ -363,7 +371,7 @@ contract PassEscrow {
         if (j.status != PassTypes.JobStatus.Open) revert BadStatus();
         if (block.timestamp >= j.deadline) revert TooLate();
         if (j.cancelAt != 0 && block.timestamp >= j.cancelAt) revert TooLate();
-        if (j.liveSubs >= maxLiveSubs) revert TooManySubs();
+        if (j.liveSubs >= maxLiveSubs || liveSubOf[jobId][msg.sender]) revert TooManySubs();
         if (!registry.isProvider(msg.sender)) revert NotEligible();
         bytes32[] memory ex = _parties(j, msg.sender);
         if (ex[3] == ex[0] || ex[3] == ex[1] || ex[3] == ex[2]) revert SameOperator();
@@ -382,9 +390,20 @@ contract PassEscrow {
         s.feesHeld = fees;
         j.subs.push(subId);
         j.liveSubs += 1;
+        liveSubOf[jobId][msg.sender] = true;
 
+        // reserve = APPEAL_N: draw only when an appeal could still be drawn.
         uint256 r = panel.openRound(
-            subId, COMMITTEE_N, COMMITTEE_K, _lockPerSeat(j.reward, COMMITTEE_K), msg.sender, ex, 0, j.w.commit, j.w.reveal
+            subId,
+            COMMITTEE_N,
+            COMMITTEE_K,
+            _lockPerSeat(j.reward, COMMITTEE_K),
+            msg.sender,
+            ex,
+            0,
+            j.w.commit,
+            j.w.reveal,
+            APPEAL_N
         );
         s.round1 = r;
         roundJob[r] = jobId;
@@ -433,7 +452,7 @@ contract PassEscrow {
             if (outcome != PassTypes.OUT_NO_POOL) panel.release(r);
             s.status = PassTypes.SubStatus.Inconclusive;
             _credit(s.provider, j.claimBond, R_CLAIM_BOND);
-            _terminate(j);
+            _terminate(j, s);
             ledger.recordProvider(
                 s.provider, s.jobId, subId, j.buyerOp, PassTypes.REP_INCONCLUSIVE, j.reward, s.feesPaid
             );
@@ -469,7 +488,8 @@ contract PassEscrow {
             _parties(j, s.provider),
             s.round1,
             j.w.commit,
-            j.w.reveal
+            j.w.reveal,
+            0
         );
         s.round2 = r;
         roundJob[r] = s.jobId;
@@ -492,7 +512,10 @@ contract PassEscrow {
         bool definite = outcome == PassTypes.OUT_FAIL || _passClass(outcome);
         bool overturned = definite && _passClass(outcome) != r1Pass;
         if (overturned) {
-            panel.slashMajority(s.round1, appellant);
+            // Restitution is capped at the appellant's appeal fees: either
+            // party controls an input (K, the hidden bundle) that decides a
+            // verdict, so an overturn must never pay more than it cost.
+            panel.slashMajority(s.round1, appellant, uint256(j.verifierFee) * APPEAL_N);
             _credit(appellant, j.appealBond, R_APPEAL_BOND);
             s.verdict = outcome;
         } else if (definite) {
@@ -539,21 +562,18 @@ contract PassEscrow {
         if (msg.sender != s.provider) revert NotProvider();
         if (s.status != PassTypes.SubStatus.Passed) revert BadStatus();
         if (s.round2 == 0 && block.timestamp < s.challengeEnd) revert TooEarly();
-        if (block.timestamp > s.claimDeadline) revert TooLate();
         Job storage j = jobs[s.jobId];
         if (j.status != PassTypes.JobStatus.Open) revert BadStatus();
         if (keccak256(abi.encodePacked(key)) != s.keyCommit) revert BadKey();
         // Claim priority: every earlier submission must be terminal.
-        uint256 i = j.scan;
-        while (_isTerminal(subs[j.subs[i]].status)) i++;
-        j.scan = uint32(i);
-        if (j.subs[i] != subId) revert NotFirst();
+        if (_head(j) != subId) revert NotFirst();
+        if (block.timestamp > _claimBy(j, s)) revert TooLate();
 
         j.status = PassTypes.JobStatus.Completed;
         j.completedAt = uint64(block.timestamp);
         j.winner = subId;
         s.status = PassTypes.SubStatus.Claimed;
-        _terminate(j);
+        _terminate(j, s);
         uint256 reward = j.reward;
         _credit(s.provider, reward, R_REWARD);
         _credit(s.provider, j.claimBond, R_CLAIM_BOND);
@@ -567,17 +587,24 @@ contract PassEscrow {
         emit Completed(s.jobId, subId, s.provider, key, reward);
     }
 
-    /// Passed but unclaimed after claimDeadline: claimBond to refundTo, job
-    /// stays Open. If the job was already completed by an earlier submission,
-    /// this closes the submission at once and returns the claimBond.
+    /// Passed but unclaimed after its claim window: claimBond to refundTo, job
+    /// stays Open. The window ends at the later of claimDeadline and w.claim
+    /// after every earlier submission became terminal, and only the first
+    /// live submission can lapse, so a submission never forfeits its bond
+    /// for a wait it could not avoid. If the job was already completed by an
+    /// earlier submission, this closes the submission at once and returns
+    /// the claimBond.
     function reopenUnclaimed(uint256 subId) external nonReentrant {
         Sub storage s = subs[subId];
         if (s.status != PassTypes.SubStatus.Passed) revert BadStatus();
         Job storage j = jobs[s.jobId];
         bool jobOpen = j.status == PassTypes.JobStatus.Open;
-        if (jobOpen && block.timestamp <= s.claimDeadline) revert TooEarly();
+        if (jobOpen) {
+            if (_head(j) != subId) revert NotFirst();
+            if (block.timestamp <= _claimBy(j, s)) revert TooEarly();
+        }
         s.status = PassTypes.SubStatus.Lapsed;
-        _terminate(j);
+        _terminate(j, s);
         if (s.round2 == 0) panel.release(s.round1);
         if (jobOpen) {
             _credit(j.refundTo, j.claimBond, R_CLAIM_BOND_FORFEIT);
@@ -681,14 +708,43 @@ contract PassEscrow {
 
     function _failFinal(uint256 subId, Sub storage s, Job storage j) internal {
         s.status = PassTypes.SubStatus.FailedFinal;
-        _terminate(j);
+        _terminate(j, s);
         _credit(s.provider, j.claimBond, R_CLAIM_BOND);
         ledger.recordProvider(s.provider, s.jobId, subId, j.buyerOp, PassTypes.REP_FAILED, j.reward, s.feesPaid);
         emit FailFinal(subId);
     }
 
-    function _terminate(Job storage j) internal {
+    function _terminate(Job storage j, Sub storage s) internal {
         j.liveSubs -= 1;
+        s.doneAt = uint64(block.timestamp);
+        liveSubOf[s.jobId][s.provider] = false;
+    }
+
+    /// The first non-terminal submission of the job. Advances the scan
+    /// pointer and folds the terminal times it passes into scanAt.
+    function _head(Job storage j) internal returns (uint256) {
+        uint256 i = j.scan;
+        uint64 at = j.scanAt;
+        while (true) {
+            Sub storage x = subs[j.subs[i]];
+            if (!_isTerminal(x.status)) break;
+            if (x.doneAt > at) at = x.doneAt;
+            i++;
+        }
+        j.scan = uint32(i);
+        j.scanAt = at;
+        return j.subs[i];
+    }
+
+    /// End of the claim window of the head submission `s`.
+    function _claimBy(Job storage j, Sub storage s) internal view returns (uint256) {
+        uint256 a = s.claimDeadline;
+        uint256 b = uint256(j.scanAt) + j.w.claim;
+        return a > b ? a : b;
+    }
+
+    function _b(address a) internal pure returns (bytes32) {
+        return bytes32(uint256(uint160(a)));
     }
 
     function _refundJob(Job storage j) internal {
@@ -697,12 +753,18 @@ contract PassEscrow {
         _credit(j.refundTo, amt, R_REFUND);
     }
 
+    /// Party operators (0..3) and party addresses (4..7): the panel excludes
+    /// a candidate whose address or snapshot operator matches any of them.
     function _parties(Job storage j, address provider) internal view returns (bytes32[] memory ex) {
-        ex = new bytes32[](4);
+        ex = new bytes32[](8);
         ex[0] = registry.operatorOf(j.payer);
         ex[1] = registry.operatorOf(j.controller);
         ex[2] = registry.operatorOf(j.refundTo);
         ex[3] = registry.operatorOf(provider);
+        ex[4] = _b(j.payer);
+        ex[5] = _b(j.controller);
+        ex[6] = _b(j.refundTo);
+        ex[7] = _b(provider);
     }
 
     function _lockPerSeat(uint128 reward, uint8 k) internal view returns (uint128) {

@@ -19,6 +19,7 @@ import { startAnvil } from "./lib/anvil.mjs";
 import { ensureBuilt, load } from "./lib/build.mjs";
 import { assertConservation } from "./lib/assert-conservation.mjs";
 import { checkVerificationConfig, deployProtocol, validateVerificationParams } from "../scripts/deploy.mjs";
+import { drawArgs } from "../sdk/contracts.mjs";
 
 const PASS = 1;
 const FAIL = 2;
@@ -48,6 +49,8 @@ const PARAMS = {
   drawTimeout: BigInt(DAY),
 };
 const LOCK = parseEther("0.5");
+// Non-reveal slashes are credited to this unspendable sink (README Deviations).
+const SINK = "0x000000000000000000000000000000000000dEaD";
 const COMMIT_W = 600;
 const REVEAL_W = 600;
 
@@ -168,8 +171,8 @@ async function registerVerifier(ctx, who, stake, { roles = ROLE_VERIFIER, relayI
 }
 
 async function openRound(ctx, { subRef = 1n, n = 3, k = 2, lock = LOCK, payer = PAYER(), excludeOps = [], excludeRound = 0n,
-  commitW = COMMIT_W, revealW = REVEAL_W } = {}) {
-  const receipt = await send(STRANGER(), ctx.escrow, "openRound", [subRef, n, k, lock, payer, excludeOps, excludeRound, commitW, revealW]);
+  commitW = COMMIT_W, revealW = REVEAL_W, reserve = 0 } = {}) {
+  const receipt = await send(STRANGER(), ctx.escrow, "openRound", [subRef, n, k, lock, payer, excludeOps, excludeRound, commitW, revealW, reserve]);
   const id = await read(ctx.panel, "roundCount");
   return { id, receipt };
 }
@@ -179,12 +182,15 @@ async function roundInfo(ctx, id) {
   return { status, outcome, anchorBlock, commitEnd, revealEnd, members };
 }
 
+/** draw() arguments: the round's latest DrawSnapshot (sdk drawArgs). */
+const dargs = (ctx, id) => drawArgs(pc, ctx.panel, id);
+
 /** Mine until the anchor is in the past, then draw from a stranger. */
 async function drawRound(ctx, id) {
   const { anchorBlock } = await roundInfo(ctx, id);
   const head = await pc.getBlockNumber();
   if (head < anchorBlock) await node.mine(Number(anchorBlock - head));
-  await send(STRANGER(), ctx.panel, "draw", [id]);
+  await send(STRANGER(), ctx.panel, "draw", await dargs(ctx, id));
   return roundInfo(ctx, id);
 }
 
@@ -231,8 +237,11 @@ async function checkRegistry(ctx, label = "registry", extraAccounts = []) {
   let unbonding = 0n;
   let owed = 0n;
   const expectedVerifiers = new Set();
+  owed += await read(ctx.registry, "owed", [SINK]);
+  const stakes = new Map();
   for (const a of [...acct, ...extraAccounts.map((x) => getAddress(x))]) {
     const m = await memberState(ctx, a);
+    stakes.set(a, m.stake);
     assert.ok(m.locked <= m.stake, `${label}: locked > stake for ${a}`);
     stake += m.stake;
     unbonding += m.unbonding;
@@ -251,7 +260,16 @@ async function checkRegistry(ctx, label = "registry", extraAccounts = []) {
   const count = await read(ctx.registry, "verifierCount");
   const listed = new Set();
   for (let i = 0n; i < count; i++) listed.add(getAddress(await read(ctx.registry, "verifierAt", [i])));
-  assert.deepEqual([...listed].sort(), [...expectedVerifiers].sort(), `${label}: verifier list`);
+  // Listed verifiers are eligible. Below the cap every eligible member is
+  // listed; at the cap an unlisted eligible member never has more stake than
+  // the lowest listed one (eviction rule).
+  for (const a of listed) assert.ok(expectedVerifiers.has(a), `${label}: listed ${a} is not eligible`);
+  if (count < ctx.params.maxVerifiers) {
+    assert.deepEqual([...listed].sort(), [...expectedVerifiers].sort(), `${label}: verifier list`);
+  } else {
+    const low = [...listed].reduce((m, a) => (stakes.get(a) < m ? stakes.get(a) : m), 2n ** 255n);
+    for (const a of expectedVerifiers) if (!listed.has(a)) assert.ok(stakes.get(a) <= low, `${label}: unlisted ${a} outranks a listed verifier`);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -292,10 +310,10 @@ test("V1 draw: TooEarly in the same block, stranger draws after 2 blocks, 3 oper
     const nextId = (await read(ctx.panel, "roundCount")) + 1n;
     openHash = await node.wallet(STRANGER()).writeContract({
       address: ctx.escrow.address, abi: ctx.escrow.abi, functionName: "openRound",
-      args: [1n, 3, 2, LOCK, PAYER(), excludeOps, 0n, COMMIT_W, REVEAL_W], gas: 1_000_000n,
+      args: [1n, 3, 2, LOCK, PAYER(), excludeOps, 0n, COMMIT_W, REVEAL_W, 0], gas: 1_000_000n,
     });
     drawHash = await node.wallet(STRANGER()).writeContract({
-      address: ctx.panel.address, abi: ctx.panel.abi, functionName: "draw", args: [nextId], gas: 3_000_000n,
+      address: ctx.panel.address, abi: ctx.panel.abi, functionName: "draw", args: [nextId, [], [], []], gas: 3_000_000n,
     });
     await node.mine(1);
   } finally {
@@ -309,18 +327,18 @@ test("V1 draw: TooEarly in the same block, stranger draws after 2 blocks, 3 oper
   const id = await read(ctx.panel, "roundCount");
   // Decode the reason by replaying at that block: TooEarly.
   await assert.rejects(
-    pc.simulateContract({ address: ctx.panel.address, abi: ctx.panel.abi, functionName: "draw", args: [id], account: STRANGER(), blockNumber: openRc.blockNumber }),
+    pc.simulateContract({ address: ctx.panel.address, abi: ctx.panel.abi, functionName: "draw", args: [id, [], [], []], account: STRANGER(), blockNumber: openRc.blockNumber }),
     (e) => errText(e).includes("TooEarly"),
   );
   // One block later it is still too early (block.number == anchor).
   await node.mine(1);
-  await expectRevert(STRANGER(), ctx.panel, "draw", [id], "TooEarly");
+  await expectRevert(STRANGER(), ctx.panel, "draw", await dargs(ctx, id), "TooEarly");
 
   // After 2 blocks past the opening block, a stranger draws.
   await node.mine(1);
   const seed = await pc.readContract({ address: ctx.panel.address, abi: ctx.panel.abi, functionName: "seedOf", args: [id], blockTag: "pending" });
   const [preview] = await pc.readContract({ address: ctx.panel.address, abi: ctx.panel.abi, functionName: "previewDraw", args: [id, seed], blockTag: "pending" });
-  const rc = await send(STRANGER(), ctx.panel, "draw", [id]);
+  const rc = await send(STRANGER(), ctx.panel, "draw", await dargs(ctx, id));
   assert.equal(rc.blockNumber, openRc.blockNumber + 3n);
   const info = await roundInfo(ctx, id);
   assert.equal(info.status, ST_VOTING);
@@ -339,7 +357,7 @@ test("V1 draw: TooEarly in the same block, stranger draws after 2 blocks, 3 oper
   assert.equal(info.commitEnd, block.timestamp + BigInt(COMMIT_W));
   assert.equal(info.revealEnd, info.commitEnd + BigInt(REVEAL_W));
   // A second draw is rejected.
-  await expectRevert(STRANGER(), ctx.panel, "draw", [id], "WrongStatus");
+  await expectRevert(STRANGER(), ctx.panel, "draw", await dargs(ctx, id), "WrongStatus");
   await checkRegistry(ctx, "V1");
 });
 
@@ -387,7 +405,7 @@ test("V3 stake weighting: 10x stake drawn more often; splitting stake across 5 u
     for (let i = 0; i < 60; i++) ids.push((await openRound(ctx, { subRef: BigInt(i + 1), lock })).id);
     await node.mine(2);
     for (const id of ids) {
-      await send(STRANGER(), ctx.panel, "draw", [id]);
+      await send(STRANGER(), ctx.panel, "draw", await dargs(ctx, id));
       const info = await roundInfo(ctx, id);
       assert.equal(info.members.length, 3);
       for (const m of info.members) freq[getAddress(m)]++;
@@ -435,7 +453,7 @@ test("V3 stake weighting: 10x stake drawn more often; splitting stake across 5 u
       return pc.readContract({ address: ctx.panel.address, abi: ctx.panel.abi, functionName: "seedOf", args: [id], blockTag: "pending" });
     })();
     const [expected] = await pc.readContract({ address: ctx.panel.address, abi: ctx.panel.abi, functionName: "previewDraw", args: [id, seedNow], blockTag: "pending" });
-    await send(STRANGER(), ctx.panel, "draw", [id]);
+    await send(STRANGER(), ctx.panel, "draw", await dargs(ctx, id));
     assert.deepEqual((await roundInfo(ctx, id)).members, expected);
     return { rate: hit / SEEDS, seats: seats / SEEDS };
   }
@@ -456,7 +474,7 @@ test("V4 fewer than minPool eligible operators gives NoPool, and resolve returns
   const { id } = await openRound(ctx);
   const head = await pc.getBlockNumber();
   await node.mine(2);
-  const rc = await send(STRANGER(), ctx.panel, "draw", [id]);
+  const rc = await send(STRANGER(), ctx.panel, "draw", await dargs(ctx, id));
   assert.ok(rc.blockNumber > head);
   let info = await roundInfo(ctx, id);
   assert.equal(info.status, ST_NO_POOL);
@@ -497,12 +515,12 @@ test("V5 expired anchor: draw reverts, reanchor then draw succeeds; abandon afte
   // Pending block number will be anchor + 257.
   const head = await pc.getBlockNumber();
   await node.mine(Number(anchorBlock + 256n - head));
-  await expectRevert(STRANGER(), ctx.panel, "draw", [id], "AnchorExpired");
+  await expectRevert(STRANGER(), ctx.panel, "draw", await dargs(ctx, id), "AnchorExpired");
   const rc = await send(STRANGER(), ctx.panel, "reanchor", [id]);
   const after = await roundInfo(ctx, id);
   assert.equal(after.anchorBlock, rc.blockNumber + 2n);
   assert.equal(after.status, ST_PENDING);
-  await expectRevert(STRANGER(), ctx.panel, "draw", [id], "TooEarly");
+  await expectRevert(STRANGER(), ctx.panel, "draw", await dargs(ctx, id), "TooEarly");
   const info = await drawRound(ctx, id);
   assert.equal(info.status, ST_VOTING);
   assert.equal(info.members.length, 3);
@@ -514,7 +532,7 @@ test("V5 expired anchor: draw reverts, reanchor then draw succeeds; abandon afte
   await send(STRANGER(), ctx.panel, "abandon", [r2]);
   assert.equal((await roundInfo(ctx, r2)).status, ST_NO_POOL);
   await node.mine(2);
-  await expectRevert(STRANGER(), ctx.panel, "draw", [r2], "WrongStatus");
+  await expectRevert(STRANGER(), ctx.panel, "draw", await dargs(ctx, r2), "WrongStatus");
   await expectRevert(STRANGER(), ctx.panel, "abandon", [r2], "WrongStatus");
   // An undrawn round past drawTimeout also resolves as NO_POOL directly.
   const r3 = (await openRound(ctx)).id;
@@ -572,7 +590,7 @@ test("V6 commit and reveal rules", async () => {
   await expectRevert(i2.members[0], ctx.panel, "commitVote", [r2, h0], "CommitClosed");
 });
 
-test("V7 resolve 2-1: PASS, minority unlocked and unslashed; non-revealer's full lock slashed to payer; majority locked until release", async () => {
+test("V7 resolve 2-1: PASS, minority unlocked and unslashed; non-revealer's full lock slashed to the sink, not the payer; majority locked until release", async () => {
   const ctx = await deployStack();
   const vs = acct.slice(1, 7);
   for (const v of vs) await registerVerifier(ctx, v, parseEther("10"));
@@ -621,7 +639,10 @@ test("V7 resolve 2-1: PASS, minority unlocked and unslashed; non-revealer's full
   const ss = await memberState(ctx, silent);
   assert.equal(ss.stake, silentBefore.stake - LOCK, "non-revealer loses its full lock");
   assert.equal(ss.locked, 0n);
-  assert.equal(await read(ctx.registry, "owed", [payer]), LOCK, "slash credited to the payer");
+  // Regression (game-theory-r1-03): the payer controls inputs that can make
+  // honest members abstain, so it must not profit from non-reveal slashes.
+  assert.equal(await read(ctx.registry, "owed", [payer]), 0n, "non-reveal slash is not credited to the payer");
+  assert.equal(await read(ctx.registry, "owed", [SINK]), LOCK, "non-reveal slash credited to the sink");
   assert.equal(await read(ctx.ledger, "verifierOutcome", [silent, b]), VREP_NON_REVEAL);
   await checkRegistry(ctx, "V7 resolved B");
   await send(STRANGER(), ctx.escrow, "release", [b]);
@@ -640,45 +661,53 @@ test("V7 resolve 2-1: PASS, minority unlocked and unslashed; non-revealer's full
   info = await roundInfo(ctx, c);
   assert.equal(info.outcome, OUT_NO_QUORUM);
 
-  // The payer withdraws its slash proceeds to another address.
-  const dest = acct[16];
-  const bal = await pc.getBalance({ address: dest });
-  await send(payer, ctx.registry, "withdraw", [dest]);
-  assert.equal(await pc.getBalance({ address: dest }), bal + LOCK);
-  await expectRevert(payer, ctx.registry, "withdraw", [dest], "NothingOwed");
+  // The payer has nothing to withdraw.
+  await expectRevert(payer, ctx.registry, "withdraw", [acct[16]], "NothingOwed");
   await checkRegistry(ctx, "V7 end");
 });
 
-test("V8 slashMajority moves the majority's full locks to `to`", async () => {
+test("V8 slashMajority moves at most `cap` from the majority's locks to `to` and unlocks the rest", async () => {
   const ctx = await deployStack();
   for (const v of acct.slice(1, 7)) await registerVerifier(ctx, v, parseEther("10"));
   const { id } = await openRound(ctx);
   const info = await drawRound(ctx, id);
   const [x, y, z] = info.members;
-  await expectRevert(STRANGER(), ctx.escrow, "slashMajority", [id, acct[15]], "WrongStatus");
+  await expectRevert(STRANGER(), ctx.escrow, "slashMajority", [id, acct[15], LOCK], "WrongStatus");
   await vote(ctx, id, { [x]: PASS, [y]: PASS, [z]: FAIL });
   await send(STRANGER(), ctx.escrow, "resolve", [id]);
   const before = Object.fromEntries(await Promise.all(info.members.map(async (m) => [m, await memberState(ctx, m)])));
   const to = acct[15];
-  await send(STRANGER(), ctx.escrow, "slashMajority", [id, to]);
+  // Regression (escrow-funds-r1-1, game-theory-r1-01/02): the total paid is
+  // capped (the escrow passes the appeal fees), split over the quorum seats.
+  const cap = LOCK / 2n;
+  await send(STRANGER(), ctx.escrow, "slashMajority", [id, to, cap]);
   for (const m of [x, y]) {
     const s = await memberState(ctx, m);
-    assert.equal(s.stake, before[m].stake - LOCK);
-    assert.equal(s.locked, 0n);
+    assert.equal(s.stake, before[m].stake - cap / 2n, "each quorum seat pays cap / seats");
+    assert.equal(s.locked, 0n, "the rest of the lock is released");
     assert.equal(await read(ctx.ledger, "verifierOutcome", [m, id]), VREP_OVERTURNED);
   }
   assert.equal((await memberState(ctx, z)).stake, before[z].stake, "minority untouched");
-  assert.equal(await read(ctx.registry, "owed", [to]), 2n * LOCK);
+  assert.equal(await read(ctx.registry, "owed", [to]), cap);
   assert.equal((await roundInfo(ctx, id)).status, ST_RELEASED);
   assert.equal(await read(ctx.panel, "lockedInRound", [id]), 0n);
-  await expectRevert(STRANGER(), ctx.escrow, "slashMajority", [id, to], "WrongStatus");
+  await expectRevert(STRANGER(), ctx.escrow, "slashMajority", [id, to, cap], "WrongStatus");
   await send(STRANGER(), ctx.escrow, "release", [id]); // no-op after slashing
   await checkRegistry(ctx, "V8");
   const bal = await pc.getBalance({ address: to });
   const rc = await send(to, ctx.registry, "withdraw", [to]);
   const gas = rc.gasUsed * rc.effectiveGasPrice;
-  assert.equal(await pc.getBalance({ address: to }), bal + 2n * LOCK - gas);
+  assert.equal(await pc.getBalance({ address: to }), bal + cap - gas);
   await checkRegistry(ctx, "V8 after withdraw");
+
+  // A cap above the locks takes at most each seat's lock.
+  const r2 = (await openRound(ctx, { subRef: 2n })).id;
+  const i2 = await drawRound(ctx, r2);
+  await vote(ctx, r2, { [i2.members[0]]: FAIL, [i2.members[1]]: FAIL, [i2.members[2]]: FAIL });
+  await send(STRANGER(), ctx.escrow, "resolve", [r2]);
+  await send(STRANGER(), ctx.escrow, "slashMajority", [r2, to, 100n * LOCK]);
+  assert.equal(await read(ctx.registry, "owed", [to]), 3n * LOCK);
+  await checkRegistry(ctx, "V8 large cap");
 });
 
 test("V9 unbonding: limited to free stake, 7 day delay, verifier below minimum delisted", async () => {
@@ -728,16 +757,16 @@ test("V10 access control: lock, unlock, slash only from the panel; openRound, re
   await expectRevert(ctx.escrow.address, ctx.registry, "lock", [v, 1n], "NotPanel");
   await node.rpc("anvil_stopImpersonatingAccount", [ctx.escrow.address]);
 
-  await expectRevert(STRANGER(), ctx.panel, "openRound", [1n, 3, 2, LOCK, PAYER(), [], 0n, COMMIT_W, REVEAL_W], "NotEscrow");
+  await expectRevert(STRANGER(), ctx.panel, "openRound", [1n, 3, 2, LOCK, PAYER(), [], 0n, COMMIT_W, REVEAL_W, 0], "NotEscrow");
   const { id } = await openRound(ctx);
   for (const fn of ["resolve", "release"]) await expectRevert(STRANGER(), ctx.panel, fn, [id], "NotEscrow");
-  await expectRevert(STRANGER(), ctx.panel, "slashMajority", [id, STRANGER()], "NotEscrow");
+  await expectRevert(STRANGER(), ctx.panel, "slashMajority", [id, STRANGER(), 1n], "NotEscrow");
   // Bad round parameters from the escrow.
-  await expectRevert(STRANGER(), ctx.escrow, "openRound", [1n, 3, 1, LOCK, PAYER(), [], 0n, COMMIT_W, REVEAL_W], "BadParams");
-  await expectRevert(STRANGER(), ctx.escrow, "openRound", [1n, 3, 4, LOCK, PAYER(), [], 0n, COMMIT_W, REVEAL_W], "BadParams");
-  await expectRevert(STRANGER(), ctx.escrow, "openRound", [1n, 17, 9, LOCK, PAYER(), [], 0n, COMMIT_W, REVEAL_W], "BadParams");
-  await expectRevert(STRANGER(), ctx.escrow, "openRound", [1n, 3, 2, 0n, PAYER(), [], 0n, COMMIT_W, REVEAL_W], "BadParams");
-  await expectRevert(STRANGER(), ctx.escrow, "openRound", [1n, 3, 2, LOCK, PAYER(), [], 99n, COMMIT_W, REVEAL_W], "BadRound");
+  await expectRevert(STRANGER(), ctx.escrow, "openRound", [1n, 3, 1, LOCK, PAYER(), [], 0n, COMMIT_W, REVEAL_W, 0], "BadParams");
+  await expectRevert(STRANGER(), ctx.escrow, "openRound", [1n, 3, 4, LOCK, PAYER(), [], 0n, COMMIT_W, REVEAL_W, 0], "BadParams");
+  await expectRevert(STRANGER(), ctx.escrow, "openRound", [1n, 17, 9, LOCK, PAYER(), [], 0n, COMMIT_W, REVEAL_W, 0], "BadParams");
+  await expectRevert(STRANGER(), ctx.escrow, "openRound", [1n, 3, 2, 0n, PAYER(), [], 0n, COMMIT_W, REVEAL_W, 0], "BadParams");
+  await expectRevert(STRANGER(), ctx.escrow, "openRound", [1n, 3, 2, LOCK, PAYER(), [], 99n, COMMIT_W, REVEAL_W, 0], "BadRound");
 });
 
 test("V11 Relay linking: owner and compute succeed, stranger and unknown id revert BadLink, refreshLink clears after an owner change", async () => {
@@ -816,12 +845,11 @@ test("V12 registry conservation (ETH and ERC-20, fee-on-transfer rejected, all z
   await vote(ctx, id, { [info.members[0]]: PASS, [info.members[1]]: PASS, [info.members[2]]: null });
   await send(STRANGER(), ctx.escrow, "resolve", [id]);
   await checkRegistry(ctx, "V12 resolved");
-  await send(STRANGER(), ctx.escrow, "slashMajority", [id, acct[15]]);
+  await send(STRANGER(), ctx.escrow, "slashMajority", [id, acct[15], 2n * LOCK]);
   await checkRegistry(ctx, "V12 slashed");
   await send(acct[15], ctx.registry, "withdraw", [acct[15]]);
-  await send(PAYER(), ctx.registry, "withdraw", [acct[14]]);
   assert.equal(await read(token, "balanceOf", [acct[15]]), 2n * LOCK);
-  assert.equal(await read(token, "balanceOf", [acct[14]]), LOCK);
+  assert.equal(await read(ctx.registry, "owed", [SINK]), LOCK, "non-reveal slash sits in the sink");
   for (const v of vs) {
     const free = await read(ctx.registry, "freeStake", [v]);
     await send(v, ctx.registry, "requestUnbond", [free]);
@@ -830,7 +858,7 @@ test("V12 registry conservation (ETH and ERC-20, fee-on-transfer rejected, all z
   await node.increaseTime(7 * DAY + 1);
   for (const v of vs) await send(v, ctx.registry, "withdrawUnbonded", []);
   await checkRegistry(ctx, "V12 exited");
-  assert.equal(await read(token, "balanceOf", [ctx.registry.address]), 0n, "registry drained after every exit");
+  assert.equal(await read(token, "balanceOf", [ctx.registry.address]), LOCK, "registry holds only the burned sink balance after every exit");
 
   // Fee-on-transfer asset is rejected by the balance-delta check.
   const fee = { address: await node.deploy(A.FeeToken, [100n]), abi: A.FeeToken.abi };
@@ -848,14 +876,13 @@ test("V12 registry conservation (ETH and ERC-20, fee-on-transfer rejected, all z
   const r = (await openRound(ectx)).id;
   const ri = await drawRound(ectx, r);
   await vote(ectx, r, { [ri.members[0]]: PASS, [ri.members[1]]: FAIL });
-  await send(STRANGER(), ectx.escrow, "resolve", [r]); // NO_QUORUM, third member slashed to payer
+  await send(STRANGER(), ectx.escrow, "resolve", [r]); // NO_QUORUM, third member slashed to the sink
   await checkRegistry(ectx, "V12 eth resolved");
-  await send(PAYER(), ectx.registry, "withdraw", [PAYER()]);
   for (const v of vs) await send(v, ectx.registry, "requestUnbond", [await read(ectx.registry, "freeStake", [v])]);
   await node.increaseTime(7 * DAY + 1);
   for (const v of vs) await send(v, ectx.registry, "withdrawUnbonded", []);
   await checkRegistry(ectx, "V12 eth exited");
-  assert.equal(await pc.getBalance({ address: ectx.registry.address }), 0n);
+  assert.equal(await pc.getBalance({ address: ectx.registry.address }), await read(ectx.registry, "owed", [SINK]));
 });
 
 test("Extra: a re-entering receiver cannot double-withdraw unbonded stake or slash proceeds", async () => {
@@ -875,7 +902,7 @@ test("Extra: a re-entering receiver cannot double-withdraw unbonded stake or sla
   await checkRegistry(ctx, "reentrancy", [rr.address]);
 });
 
-test("Extra: draw gas stays bounded with the maximum 128 verifiers; the 129th verifier is rejected PoolFull", async () => {
+test("Extra: draw gas stays bounded with the maximum 128 verifiers; a full list never reverts and a higher stake evicts the lowest", async () => {
   const ctx = await deployStack();
   const extra = Array.from({ length: 129 }, (_, i) => getAddress(`0x${(0xbeef0000 + i).toString(16).padStart(40, "0")}`));
   for (const a of extra) {
@@ -891,9 +918,17 @@ test("Extra: draw gas stays bounded with the maximum 128 verifiers; the 129th ve
     if (i % 32 === 31 || i === 127) assert.equal((await pc.waitForTransactionReceipt({ hash })).status, "success");
   }
   assert.equal(await read(ctx.registry, "verifierCount"), 128n);
-  await expectRevert(extra[128], ctx.registry, "register", [ROLE_VERIFIER, keccak256(toHex("k128")), "m", 0n], "PoolFull", parseEther("1"));
-  // Provider-only registration still works when the verifier pool is full.
-  await send(extra[128], ctx.registry, "register", [ROLE_PROVIDER, keccak256(toHex("k128")), "m", 0n], parseEther("1"));
+  // Regression (panel-registry-r1-2): a full list no longer reverts register
+  // or addStake. A newcomer with no more stake than the lowest listed
+  // verifier stays unlisted; topping up past it evicts the lowest.
+  await send(extra[128], ctx.registry, "register", [ROLE_PROVIDER | ROLE_VERIFIER, keccak256(toHex("k128")), "m", 0n], parseEther("1"));
+  assert.equal(await read(ctx.registry, "isVerifier", [extra[128]]), false, "equal stake does not evict");
+  assert.equal(await read(ctx.registry, "isProvider", [extra[128]]), true);
+  await send(extra[128], ctx.registry, "addStake", [parseEther("9")], parseEther("9"));
+  assert.equal(await read(ctx.registry, "isVerifier", [extra[128]]), true, "higher stake evicts the lowest");
+  assert.equal(await read(ctx.registry, "verifierCount"), 128n);
+  assert.equal(await read(ctx.registry, "isVerifier", [extra[0]]), false, "the first lowest-stake verifier was evicted");
+  await checkRegistry(ctx, "eviction", extra);
 
   // Worst case: 5 seats, 32 excluded operators, and an excluded earlier round.
   const r1 = (await openRound(ctx, { n: 5, k: 4, lock: parseEther("0.1") })).id;
@@ -913,4 +948,109 @@ test("Extra: draw gas stays bounded with the maximum 128 verifiers; the 129th ve
   assert.ok(rc.gasUsed < 3_000_000n, `draw used ${rc.gasUsed} gas`);
   for (const a of extra) await node.rpc("anvil_stopImpersonatingAccount", [a]);
   await checkRegistry(ctx, "gas bound", extra);
+});
+
+// ---------------------------------------------------------------------------
+// Regression tests for the round-1 review findings (see protocol/README.md,
+// Deviations: "Draw snapshot", "Party address exclusion", "Appeal reserve").
+// ---------------------------------------------------------------------------
+
+test("R-panel-1: stake changes after the seed is known cannot steer the committee (draw uses the open-time snapshot)", async () => {
+  const ctx = await deployStack();
+  const vs = acct.slice(1, 9);
+  for (const v of vs) await registerVerifier(ctx, v, parseEther("10"));
+  const attacker = vs[0];
+  const { id } = await openRound(ctx, { lock: parseEther("0.01") });
+  const [, addrs, free, ops] = await dargs(ctx, id);
+  assert.equal(addrs.length, 8, "DrawSnapshot carries the listed verifiers");
+  await node.mine(2); // anchor mined: the seed is public now
+  const seed = await pc.readContract({ address: ctx.panel.address, abi: ctx.panel.abi, functionName: "seedOf", args: [id], blockTag: "pending" });
+  const [atOpen] = await read(ctx.panel, "previewDraw", [id, seed]);
+  // The attacker grinds addStake amounts until the live sampler changes the
+  // committee in its favour (or at least changes it).
+  let delta = 0n;
+  for (let d = 1n; d <= 400n; d++) {
+    await node.rpc("evm_snapshot", []).then(async (snap) => {
+      try {
+        await send(attacker, ctx.registry, "addStake", [d * parseEther("0.37")], d * parseEther("0.37"));
+        const [live] = await read(ctx.panel, "previewDraw", [id, seed]);
+        if (live.join() !== atOpen.join() && live.includes(attacker)) delta = d;
+      } finally {
+        await node.rpc("evm_revert", [snap]);
+      }
+    });
+    if (delta) break;
+  }
+  assert.ok(delta > 0n, "found a stake change that steers the live sampler");
+  await send(attacker, ctx.registry, "addStake", [delta * parseEther("0.37")], delta * parseEther("0.37"));
+  const [live] = await read(ctx.panel, "previewDraw", [id, seed]);
+  assert.notDeepEqual(live, atOpen, "the live sampler moved");
+  // A tampered snapshot is rejected.
+  const forged = [...free];
+  forged[0] = forged[0] + 1n;
+  await expectRevert(STRANGER(), ctx.panel, "draw", [id, addrs, forged, ops], "BadSnapshot");
+  await send(STRANGER(), ctx.panel, "draw", [id, addrs, free, ops]);
+  assert.deepEqual((await roundInfo(ctx, id)).members, atOpen, "draw used the snapshot taken at openRound");
+  await checkRegistry(ctx, "R-panel-1");
+});
+
+test("R-panel-3: party addresses are excluded, and operators are taken from the snapshot and the excluded round's draw", async () => {
+  const ctx = await deployStack();
+  const [P, O, M2, O2] = [acct[1], acct[2], acct[3], acct[4]];
+  // P is linked to a Relay agent owned by O (another key of the same party).
+  await send(DEPLOYER(), ctx.relay, "setAgent", [1n, O, P]);
+  await registerVerifier(ctx, P, parseEther("1000"), { relayId: 1n });
+  for (const v of acct.slice(5, 11)) await registerVerifier(ctx, v, parseEther("1"));
+  assert.equal(await read(ctx.registry, "operatorOf", [P]), opOf(O));
+
+  // (a) The escrow now passes party addresses too: excluding P's address
+  // keeps P off the committee even though its operator is O.
+  const a = (await openRound(ctx, { excludeOps: [opOf(P)], lock: parseEther("0.1") })).id;
+  const ia = await drawRound(ctx, a);
+  assert.ok(!ia.members.includes(P), "party address excluded");
+
+  // (b) Excluded by operator O at open; P's link is cleared before the draw.
+  // The snapshot keeps operator O, so P stays excluded.
+  const b = (await openRound(ctx, { excludeOps: [opOf(O)], lock: parseEther("0.1"), subRef: 2n })).id;
+  await send(DEPLOYER(), ctx.relay, "setAgent", [1n, O, acct[12]]);
+  await send(STRANGER(), ctx.registry, "refreshLink", [P]);
+  assert.equal(await read(ctx.registry, "operatorOf", [P]), opOf(P), "link cleared");
+  const ib = await drawRound(ctx, b);
+  assert.ok(!ib.members.includes(P), "operator change after open does not make a party eligible");
+
+  // (c) excludeRound uses the operators recorded at the earlier draw.
+  const ctx2 = await deployStack();
+  await send(DEPLOYER(), ctx2.relay, "setAgent", [2n, O2, acct[1]]);
+  await send(DEPLOYER(), ctx2.relay, "setAgent", [3n, O2, M2]);
+  await registerVerifier(ctx2, acct[1], parseEther("1000"), { relayId: 2n }); // M1, operator O2
+  await registerVerifier(ctx2, M2, parseEther("1000"), { relayId: 3n }); // sibling, operator O2
+  for (const v of acct.slice(5, 14)) await registerVerifier(ctx2, v, parseEther("1"));
+  let r1;
+  let i1;
+  for (let i = 0; i < 10; i++) {
+    r1 = (await openRound(ctx2, { lock: parseEther("0.1"), subRef: BigInt(10 + i) })).id;
+    i1 = await drawRound(ctx2, r1);
+    if (i1.members.includes(acct[1])) break;
+  }
+  assert.ok(i1.members.includes(acct[1]), "M1 drawn into round 1");
+  // M1's link is cleared after round 1.
+  await send(DEPLOYER(), ctx2.relay, "setAgent", [2n, O2, acct[15]]);
+  await send(STRANGER(), ctx2.registry, "refreshLink", [acct[1]]);
+  const r2 = (await openRound(ctx2, { n: 5, k: 4, lock: parseEther("0.1"), excludeRound: r1, subRef: 99n })).id;
+  const i2 = await drawRound(ctx2, r2);
+  assert.equal(i2.status, ST_VOTING);
+  assert.ok(!i2.members.includes(M2), "a sibling of an earlier member (same recorded operator) is excluded");
+  assert.ok(!i2.members.includes(acct[1]), "the earlier member is excluded");
+});
+
+test("R-panel-reserve: a round with reserve needs n + max(minPool, reserve) eligible operators", async () => {
+  const ctx = await deployStack();
+  for (const v of acct.slice(1, 8)) await registerVerifier(ctx, v, parseEther("10")); // 7 operators
+  const a = (await openRound(ctx, { reserve: 5 })).id;
+  assert.equal((await drawRound(ctx, a)).status, ST_NO_POOL, "3 + 5 = 8 needed, 7 eligible");
+  const b = (await openRound(ctx, { subRef: 2n })).id;
+  assert.equal((await drawRound(ctx, b)).status, ST_VOTING, "without reserve, max(3, 5) = 5 suffices");
+  await registerVerifier(ctx, acct[8], parseEther("10"));
+  const c = (await openRound(ctx, { reserve: 5, subRef: 3n })).id;
+  assert.equal((await drawRound(ctx, c)).status, ST_VOTING, "8 eligible operators draw");
 });

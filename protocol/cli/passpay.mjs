@@ -97,8 +97,40 @@ function readState(file) {
 function writeState(file, st) {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const tmp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(st, null, 2), { mode: 0o600 });
+  const fd = fs.openSync(tmp, "w", 0o600);
+  try {
+    fs.writeFileSync(fd, JSON.stringify(st, null, 2));
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
   fs.renameSync(tmp, file);
+  try {
+    const dfd = fs.openSync(path.dirname(file), "r");
+    try {
+      fs.fsyncSync(dfd);
+    } finally {
+      fs.closeSync(dfd);
+    }
+  } catch {
+    // Directory fsync is not supported everywhere; the file itself is synced.
+  }
+}
+
+// The secrets of a job: by jobId once linked, else by the termsHash recorded
+// onchain. post writes the termsHash entry durably BEFORE it sends postJob, so
+// a crash or RPC timeout after broadcast does not lose the salt and key.
+async function jobSecrets(ctx, file, jobId) {
+  const st = readState(file);
+  const linked = st.jobs?.[String(jobId)];
+  if (linked) return linked;
+  const j = await ctx.read("escrow", "job", [BigInt(jobId)]);
+  const byTerms = st.terms?.[String(j.termsHash).toLowerCase()];
+  if (!byTerms) return undefined;
+  st.jobs = st.jobs ?? {};
+  st.jobs[String(jobId)] = byTerms;
+  writeState(file, st);
+  return byTerms;
 }
 
 async function scanEvents(ctx, names) {
@@ -207,12 +239,20 @@ async function cmdPost(flags, out) {
     out(`hidden bundle pinned encrypted as ${cid}`);
   }
   const params = toJobParams(terms, { controller: ctx.me, refundTo: flags["refund-to"] ?? ctx.me, termsCID });
+  // Persist the secrets (fsync) keyed by termsHash before anything is sent.
+  const file = stateFile(flags, ctx.network);
+  const entry = { termsHash: hash, termsCID, ...(hiddenState ? { hidden: hiddenState } : {}) };
+  const pre = readState(file);
+  pre.jobs = pre.jobs ?? {};
+  pre.terms = pre.terms ?? {};
+  pre.terms[hash.toLowerCase()] = entry;
+  writeState(file, pre);
   const receipt = await ctx.sender.send({ ...ctx.c.escrow, functionName: "postJob", args: [params], value: postJobValue(terms) });
   const ev = decodeLogs(receipt.logs, protocolEventAbi(ctx.abis)).find((e) => e.eventName === "JobPosted");
   const jobId = ev.args.jobId.toString();
-  const file = stateFile(flags, ctx.network);
   const st = readState(file);
-  st.jobs[jobId] = { termsHash: hash, termsCID, ...(hiddenState ? { hidden: hiddenState } : {}) };
+  st.jobs = st.jobs ?? {};
+  st.jobs[jobId] = entry;
   writeState(file, st);
   out(`jobId ${jobId}`);
   out(`baselineRound ${(await ctx.read("escrow", "job", [BigInt(jobId)])).baselineRound}`);
@@ -245,7 +285,7 @@ async function cmdShareTests(flags, pos, out) {
   const roundId = BigInt(pos[0] ?? NaN);
   const ctx = await context(flags, { write: true });
   const jobId = await ctx.read("escrow", "roundJob", [roundId]);
-  const st = readState(stateFile(flags, ctx.network)).jobs[String(jobId)];
+  const st = await jobSecrets(ctx, stateFile(flags, ctx.network), jobId);
   if (!st?.hidden) throw new UsageError(`no hidden-test secrets for job ${jobId} in the buyer state`);
   const info = await ctx.read("panel", "roundInfo", [roundId]);
   if (Number(info[0]) !== 1) throw new UsageError(`round ${roundId} is ${ROUND_STATUS[Number(info[0])]}, not Voting`);
@@ -282,7 +322,7 @@ async function cmdSimple(fn, label, flags, pos, out) {
 async function cmdRevealHidden(flags, pos, out) {
   const jobId = BigInt(pos[0] ?? NaN);
   const ctx = await context(flags, { write: true });
-  const st = readState(stateFile(flags, ctx.network)).jobs[String(jobId)];
+  const st = await jobSecrets(ctx, stateFile(flags, ctx.network), jobId);
   if (!st?.hidden) throw new UsageError(`no hidden-test secrets for job ${jobId} in the buyer state`);
   const store = openStore(flags.store);
   const bundle = decryptPatch(hexToBytes(st.hidden.key), await store.get(st.hidden.cid));

@@ -30,6 +30,8 @@ contract MockPanel is IVerifierPanel {
         uint32 releaseCalls;
         address slashedTo;
         uint32 slashCalls;
+        uint8 reserve;
+        uint256 slashCap;
     }
 
     address public escrow;
@@ -67,7 +69,8 @@ contract MockPanel is IVerifierPanel {
         bytes32[] calldata excludeOps,
         uint256 excludeRound,
         uint32 commitWindow,
-        uint32 revealWindow
+        uint32 revealWindow,
+        uint8 reserve
     ) external onlyEscrow returns (uint256 roundId) {
         roundId = ++roundCount;
         MockRound storage r = rounds[roundId];
@@ -80,6 +83,7 @@ contract MockPanel is IVerifierPanel {
         r.commitWindow = commitWindow;
         r.revealWindow = revealWindow;
         r.anchorBlock = uint64(block.number + 2);
+        r.reserve = reserve;
         excludeOps_[roundId] = excludeOps;
         emit MockRoundOpened(roundId, subRef, n, k, lockPerSeat, payer);
     }
@@ -127,8 +131,9 @@ contract MockPanel is IVerifierPanel {
         emit MockReleased(roundId);
     }
 
-    function slashMajority(uint256 roundId, address to) external onlyEscrow {
+    function slashMajority(uint256 roundId, address to, uint256 cap) external onlyEscrow {
         rounds[roundId].slashedTo = to;
+        rounds[roundId].slashCap = cap;
         rounds[roundId].slashCalls += 1;
         emit MockSlashedMajority(roundId, to);
     }

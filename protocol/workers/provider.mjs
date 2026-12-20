@@ -5,7 +5,11 @@
 //   1. fetch and validate the terms (hash, schema, onchain job), apply the
 //      policy (reward range, fee cap), clone the repo at the commit and call
 //      solver.solve(terms, repoDir) for a unified diff; pre-run the public tests
-//      with runner-local and skip the job if they do not pass;
+//      with a sandboxed runner (runner-docker) and skip the job if they do
+//      not pass. The setup and test argv are chosen by the job poster, so the
+//      pre-run never uses runner-local (same uid, no sandbox: poster code
+//      could read this process's key from /proc) unless the operator opts in
+//      with policy.unsafeLocalPrerun / --unsafe-local-prerun (tests only);
 //   2. encrypt the diff under a fresh K, pin the ciphertext, JOURNAL K, and
 //      submit (paying 3 * verifierFee + claimBond);
 //   3. on Drawn for its round, sealKey: K sealed to every member's registered
@@ -16,6 +20,7 @@
 //
 // CLI: node protocol/workers/provider.mjs --network <json> --key-env PROVIDER_KEY --store <dir|kubo-url>
 //        --fixture-patch <name> [--journal <dir>] [--register-stake <wei>] [--max-reward <wei>] [--no-prerun]
+//        [--runner docker|local] [--unsafe-local-prerun]
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -41,6 +46,23 @@ export function providerAllow(c) {
     [c.panel.address.toLowerCase()]: [...KEEPER_FUNCTIONS.panel],
     [c.registry.address.toLowerCase()]: ["register", "addStake", "setKey"],
   };
+}
+
+/** True when the runner executes commands on this host without a sandbox. */
+export function isUnsandboxed(runner) {
+  return !runner || runner === runnerLocal || runner.name === "runner-local";
+}
+
+/**
+ * Whether the provider may pre-run the poster's setup and test argv. Never on
+ * an unsandboxed runner unless policy.unsafeLocalPrerun is set explicitly.
+ * @returns {{ ok: boolean, why?: string }}
+ */
+export function prerunAllowed(runner, policy = {}) {
+  if (policy.prerun === false) return { ok: false, why: "pre-run disabled by policy" };
+  if (isUnsandboxed(runner) && policy.unsafeLocalPrerun !== true)
+    return { ok: false, why: "pre-run skipped: runner-local is unsandboxed and poster commands could read this process (use --runner docker)" };
+  return { ok: true };
 }
 
 /** Clone `src` into a fresh temp dir at `commit` (no shell, stripped env). */
@@ -135,7 +157,9 @@ export async function createProvider(o) {
         co.cleanup();
       }
       if (!diff) return log(`job ${id}: solver declined`);
-      if (policy.prerun) {
+      const pr = prerunAllowed(runner, policy);
+      if (!pr.ok) log(`job ${id}: ${pr.why}`);
+      else {
         const pre = await runner.run({ repoUrl: terms.repo.url, commit: terms.repo.commit, patch: diff, terms, log });
         if (pre.verdict !== VERDICT.PASS && pre.verdict !== VERDICT.PASS_PUBLIC_ONLY)
           return log(`job ${id}: pre-run ${pre.verdictName}${pre.reason ? ` (${pre.reason})` : ""}, not submitting`);
@@ -266,7 +290,7 @@ export async function startProvider(o) {
 }
 
 async function main(argv) {
-  const { flags } = parseArgs(argv, { booleans: ["no-prerun", "no-keeper", "withdraw-to-relay"] });
+  const { flags } = parseArgs(argv, { booleans: ["no-prerun", "no-keeper", "withdraw-to-relay", "unsafe-local-prerun"] });
   const network = loadNetwork(flags.network);
   const account = accountFromKeyEnv(flags["key-env"]);
   const store = openStore(flags.store);
@@ -275,6 +299,9 @@ async function main(argv) {
   if (!flags["fixture-patch"])
     throw new UsageError("only the fixture solver ships in this phase: pass --fixture-patch <name> (relay-workspace is a stub)");
   const { createFixtureSolver } = await import("./solvers/fixture-solver.mjs");
+  let runner = runnerLocal;
+  if ((flags.runner ?? "docker") === "docker") runner = (await import("./runner-docker.mjs")).default;
+  else if (flags.runner !== "local") throw new UsageError("--runner must be docker or local");
   console.log("PassPay provider. UNAUDITED / TESTNET ONLY. Local anvil only.");
   const p = await startProvider({
     network,
@@ -282,11 +309,13 @@ async function main(argv) {
     publicClient,
     store,
     solver: createFixtureSolver({ patch: flags["fixture-patch"] }),
+    runner,
     journalDir: flags.journal ?? path.resolve(".passpay/provider-journal"),
     keeper: !flags["no-keeper"],
     intervalMs: Number(flags["interval-ms"] ?? 2000),
     policy: {
       prerun: !flags["no-prerun"],
+      unsafeLocalPrerun: !!flags["unsafe-local-prerun"],
       withdrawToRelay: !!flags["withdraw-to-relay"],
       ...(flags["max-reward"] ? { maxReward: BigInt(flags["max-reward"]) } : {}),
       ...(flags["max-fees"] ? { maxFees: BigInt(flags["max-fees"]) } : {}),

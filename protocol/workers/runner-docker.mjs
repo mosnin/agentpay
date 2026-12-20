@@ -16,6 +16,20 @@ import { VERDICT } from "../sdk/verdict.mjs";
 
 export const DOCKER_LABEL = "runner-docker (network none, read-only, cap-drop ALL)";
 
+/**
+ * Image references runner-docker accepts: an anchored OCI reference pinned by
+ * digest (lowercase repository path, optional registry host and tag) or a
+ * bare sha256 digest. It can never start with "-", so it can never be read
+ * as a docker option (offchain-r1-01).
+ */
+export const IMAGE_REF_RE =
+  /^(?:(?:[a-z0-9]+(?:[._-][a-z0-9]+)*(?::[0-9]+)?\/)?[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*(?:\/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)*(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?@sha256:[0-9a-f]{64}|sha256:[0-9a-f]{64})$/;
+
+/** True when `image` is a digest-pinned reference safe to put in docker argv. */
+export function validImageRef(image) {
+  return typeof image === "string" && IMAGE_REF_RE.test(image);
+}
+
 /** True when `docker info` succeeds; otherwise {ok:false, reason}. */
 export function dockerAvailable() {
   const r = spawnSync("docker", ["info", "--format", "{{.ServerVersion}}"], { encoding: "utf8", timeout: 15_000 });
@@ -25,7 +39,8 @@ export function dockerAvailable() {
 }
 
 /** The docker argv for one command (exported for tests and audits). */
-export function dockerArgv({ image, workDir, argv, runIndex, limits = {}, name }) {
+export function dockerArgv({ image, workDir, argv, runIndex, limits = {}, name, roFiles = [] }) {
+  if (!validImageRef(image)) throw new Error(`refusing image reference ${JSON.stringify(image)}`);
   const out = [
     "run", "--rm",
     ...(name ? ["--name", name] : []),
@@ -41,6 +56,8 @@ export function dockerArgv({ image, workDir, argv, runIndex, limits = {}, name }
     "-e", "HOME=/tmp",
     ...(runIndex !== undefined ? ["-e", `PASSPAY_RUN_INDEX=${runIndex}`] : []),
     "-v", `${workDir}:/work`,
+    // Hidden test files are bind-mounted read-only over the checkout.
+    ...roFiles.flatMap((f) => ["-v", `${f.host}:/work/${f.rel}:ro`]),
     "-w", "/work",
     image,
     ...argv,
@@ -54,7 +71,7 @@ export function dockerArgv({ image, workDir, argv, runIndex, limits = {}, name }
  */
 export async function run(opts) {
   const image = opts.terms?.image?.digest;
-  if (!image || !/@sha256:[0-9a-f]{64}$|^sha256:[0-9a-f]{64}$/.test(image)) {
+  if (!validImageRef(image)) {
     return {
       verdict: VERDICT.FAIL,
       verdictName: "FAIL",
@@ -66,7 +83,9 @@ export async function run(opts) {
   }
   const exec = async (argv, o) => {
     const name = `passpay-run-${randomUUID()}`;
-    const args = dockerArgv({ image, workDir: o.cwd, argv, runIndex: o.env.PASSPAY_RUN_INDEX, limits: opts.limits, name });
+    const args = dockerArgv({
+      image, workDir: o.cwd, argv, runIndex: o.env.PASSPAY_RUN_INDEX, limits: opts.limits, name, roFiles: o.roFiles ?? [],
+    });
     const r = await execArgv(["docker", ...args], { ...o, env: { PATH: process.env.PATH, HOME: o.env.HOME } });
     // Killing the docker CLI does not stop the container: kill it by name.
     if (r.timedOut) spawnSync("docker", ["kill", name], { timeout: 30_000 });

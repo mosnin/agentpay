@@ -141,17 +141,20 @@ interface IVerifierPanel {
         bytes32[] calldata excludeOps,
         uint256 excludeRound,
         uint32 commitWindow,
-        uint32 revealWindow
+        uint32 revealWindow,
+        uint8 reserve
     ) external returns (uint256 roundId);
-    // onlyEscrow. Slashes non-revealers to payer, unlocks minority and
-    // non-quorum revealers, keeps majority locks until release or slashMajority.
+    // onlyEscrow. Slashes non-revealers to the panel's SLASH_SINK, unlocks
+    // minority and non-quorum revealers, keeps majority locks until release
+    // or slashMajority. (README Deviations: "Non-reveal slash sink".)
     function resolve(uint256 roundId)
         external
         returns (uint8 outcome, address[] memory majority, address[] memory others);
     // onlyEscrow. Unlocks every remaining lock of the round.
     function release(uint256 roundId) external;
-    // onlyEscrow. Moves the full lock of each majority member to `to`.
-    function slashMajority(uint256 roundId, address to) external;
+    // onlyEscrow. Moves at most `cap` in total from the majority's locks to
+    // `to` and unlocks the rest. (README Deviations: "Overturn restitution".)
+    function slashMajority(uint256 roundId, address to, uint256 cap) external;
     function roundInfo(uint256 roundId)
         external
         view
