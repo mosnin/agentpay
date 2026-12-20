@@ -80,9 +80,18 @@ export function encodeShare({ key, cid, salt }) {
   );
 }
 
-/** Parse a TestsShared envelope plaintext into {key: Uint8Array, cid, salt}. */
+/** The envelope the dApp seals (protocol/dapp/src/lib/hidden.mjs). */
+export const DAPP_ENVELOPE_VERSION = "passpay.tests-envelope/v1";
+
+/**
+ * Parse a TestsShared envelope plaintext into {key: Uint8Array, cid, salt}.
+ * Accepts the CLI payload {key, cid, salt} and the dApp payload
+ * {v: "passpay.tests-envelope/v1", bundleKey, bundleCID, salt, bundleSha256};
+ * both name the same secretbox key, ciphertext CID and commitment salt.
+ */
 export function decodeShare(bytes) {
-  const s = JSON.parse(new TextDecoder().decode(bytes));
+  let s = JSON.parse(new TextDecoder().decode(bytes));
+  if (s?.v === DAPP_ENVELOPE_VERSION) s = { key: s.bundleKey, cid: s.bundleCID, salt: s.salt };
   if (!/^0x[0-9a-fA-F]{64}$/.test(s?.key ?? "") || typeof s.cid !== "string" || !/^0x[0-9a-fA-F]{64}$/.test(s.salt ?? ""))
     throw new Error("malformed TestsShared payload");
   return { key: hexToBytes(s.key), cid: s.cid, salt: s.salt };

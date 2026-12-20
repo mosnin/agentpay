@@ -7,7 +7,7 @@ import { href } from "../router.mjs";
 import { postJobValue, termsBytes, termsHash, toJobParams, TERMS_KIND, TERMS_VERSION, validateTerms } from "../../../sdk/terms.mjs";
 import { rawCid } from "../../../sdk/cid.mjs";
 import { fmtAmount, parseAmount } from "../lib/format.mjs";
-import { prepareHidden, secretFile } from "../lib/hidden.mjs";
+import { checkBundle, prepareHidden, secretFile } from "../lib/hidden.mjs";
 import { download, kuboPut } from "../lib/ipfs.mjs";
 import { errorText } from "../lib/wallet.mjs";
 import { ZERO_ADDRESS } from "../lib/network.mjs";
@@ -115,6 +115,14 @@ export function PostJob() {
     const file = e.target.files?.[0];
     if (!file) return setHidden(null);
     const bytes = new Uint8Array(await file.arrayBuffer());
+    try {
+      checkBundle(bytes);
+    } catch (x) {
+      setHidden(null);
+      e.target.value = "";
+      return setErr(`${x.message}. Build one with \`node protocol/cli/passpay.mjs bundle-hidden <dir> --out bundle.json\`.`);
+    }
+    setErr("");
     setHidden({ name: file.name, ...prepareHidden(bytes) });
     if (f.testsBond === "0") setF((x) => ({ ...x, testsBond: x.fee }));
   }

@@ -21,6 +21,8 @@
 //   reveal-hidden <jobId>   --store --key-env [--state]
 //   withdraw [--to <addr>] [--registry] --key-env
 //   decrypt <jobId> --out <file> --store
+//   bundle-hidden <dir> --out <file> [--hidden-test "<argv>"]   (offline: writes a
+//        passpay-hidden/v1 bundle for the dApp's hidden tests upload; no network)
 // Amounts: a plain integer is base units (wei); a decimal or a value suffixed
 // with the asset symbol ("0.1", "0.1eth") is parsed with the asset decimals.
 // Lists (--required, --protected) are comma separated and may be repeated.
@@ -49,6 +51,7 @@ const BUYER_FUNCTIONS = ["postJob", "shareTests", "appeal", "requestCancel", "fi
 const USAGE = `passpay <command> --network <network.json> [options]   (UNAUDITED, local anvil only)
 commands: post | status <jobId> | share-tests <roundId> | appeal <subId> | cancel <jobId>
           finalize-cancel <jobId> | reveal-hidden <jobId> | withdraw | decrypt <jobId> --out <file>
+          bundle-hidden <dir> --out <file> [--hidden-test "<argv>"]   (offline, no --network)
 keys are read only from the env var named by --key-env`;
 
 export function parseAmount(s, decimals = 18, symbol = "ETH", name = "amount") {
@@ -324,6 +327,16 @@ async function cmdDecrypt(flags, pos, out) {
   return 0;
 }
 
+/** Offline: build the plaintext hidden bundle the dApp expects. Never commits or shares anything. */
+function cmdBundleHidden(flags, positionals, out) {
+  const dir = positionals[0];
+  if (!dir || !flags.out) throw new UsageError("usage: bundle-hidden <dir> --out <file> [--hidden-test \"<argv>\"]");
+  const bundle = bundleFromDir(dir, flags["hidden-test"] ? { argv: splitArgv(flags["hidden-test"]) } : {});
+  fs.writeFileSync(flags.out, bundle, { mode: 0o600 });
+  out(`wrote ${flags.out} (${bundle.length} bytes, sha256 ${bundleSha256(bundle)}); keep it private until you reveal it`);
+  return 0;
+}
+
 /**
  * Run the CLI. Returns the exit code. `out` receives every line of output.
  * @param {string[]} argv
@@ -353,6 +366,8 @@ export async function main(argv, { out = (l) => console.log(l) } = {}) {
       return cmdWithdraw(flags, out);
     case "decrypt":
       return cmdDecrypt(flags, positionals, out);
+    case "bundle-hidden":
+      return cmdBundleHidden(flags, positionals, out);
     case undefined:
     case "help":
     case "--help":

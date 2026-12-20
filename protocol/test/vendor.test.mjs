@@ -2,10 +2,12 @@
 // UNAUDITED / TESTNET ONLY. No chain is used.
 //
 // 1. Every file in protocol/vendor/agenteconomy.json exists and its sha256
-//    matches the manifest (verbatim and adapted entries alike).
+//    matches the manifest (verbatim, verbatim-body and adapted entries alike;
+//    a verbatim-body entry is a provenance header of headerLines lines followed
+//    by the unchanged source bytes, checked against sourceSha256).
 // 2. The vendored Relay.sol and AgentInference.sol carry exactly the sha256
 //    values the spec pins, and are recorded as verbatim copies of commit 301038f.
-// 3. When the read-only agenteconomy checkout is present, each verbatim entry
+// 3. When the read-only agenteconomy checkout is present, each verbatim (or verbatim-body) entry
 //    is byte-identical to its source file there (skipped with a reason otherwise).
 // 4. The vendored contracts compile into the protocol unit, and no protocol
 //    contract reuses a vendored contract name.
@@ -35,10 +37,25 @@ test("every manifest entry exists and matches its recorded sha256", () => {
     const abs = path.join(repoRoot, f.path);
     assert.ok(fs.existsSync(abs), `${f.path} is listed but missing`);
     assert.equal(sha256(fs.readFileSync(abs)), f.sha256, `${f.path} sha256 differs from the manifest`);
-    assert.ok(["verbatim", "adapted"].includes(f.mode), `${f.path} has mode ${f.mode}`);
+    assert.ok(["verbatim", "verbatim-body", "adapted"].includes(f.mode), `${f.path} has mode ${f.mode}`);
     assert.ok(f.source && f.commit, `${f.path} needs source and commit`);
+    if (f.mode === "verbatim-body") {
+      // A provenance header of headerLines lines, then the source bytes unchanged.
+      assert.ok(Number.isInteger(f.headerLines) && f.headerLines > 0, `${f.path} needs headerLines`);
+      assert.equal(sha256(bodyAfterHeader(fs.readFileSync(abs), f.headerLines)), f.sourceSha256, `${f.path} body differs from sourceSha256`);
+    }
   }
 });
+
+/** Bytes after the first `lines` newline-terminated lines. */
+function bodyAfterHeader(buf, lines) {
+  let i = 0;
+  for (let n = 0; n < lines; i++) {
+    assert.ok(i < buf.length, "header longer than the file");
+    if (buf[i] === 10) n++;
+  }
+  return buf.subarray(i);
+}
 
 test("vendored Relay.sol and AgentInference.sol match the spec pins", () => {
   for (const [p, want] of Object.entries(SPEC_SHA)) {
@@ -66,6 +83,14 @@ test("verbatim entries are byte-identical to the agenteconomy source", (t) => {
     assert.ok(
       fs.readFileSync(src).equals(fs.readFileSync(path.join(repoRoot, f.path))),
       `${f.path} is not byte-identical to ${f.source}`,
+    );
+  }
+  for (const f of manifest.files.filter((x) => x.mode === "verbatim-body")) {
+    const src = path.join(AGENTECONOMY, f.source);
+    assert.ok(fs.existsSync(src), `source ${f.source} missing in ${AGENTECONOMY}`);
+    assert.ok(
+      fs.readFileSync(src).equals(bodyAfterHeader(fs.readFileSync(path.join(repoRoot, f.path)), f.headerLines)),
+      `${f.path} body is not byte-identical to ${f.source}`,
     );
   }
 });

@@ -56,7 +56,8 @@
       "source": "src/release-origin.js",
       "commit": "301038f",
       "sha256": "bf3832bb54e42cd3779a3639dac2d6a6a1c64e3b2c60fc09bcd5cb07c24083da",
-      "mode": "verbatim body with provenance header",
+      "mode": "verbatim-body",
+      "headerLines": 6,
       "unit": "U7",
       "note": "the bytes after the 6 line provenance header are identical to the source file; used to refuse wallet use on shared gateway path origins",
       "sourceSha256": "560dfcddc2b688a4ed49fa4e2e4ce1d8ac13f51e5e0b51109ffd46551c25bb02"

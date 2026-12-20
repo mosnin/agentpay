@@ -13,13 +13,17 @@
 // spawns anvil in its own process group and kills that group on stop(), on
 // process exit and on SIGINT/SIGTERM, so no anvil is ever left behind.
 import { spawn } from "node:child_process";
+import fs from "node:fs";
 import net from "node:net";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   createPublicClient,
   createWalletClient,
+  decodeErrorResult,
   defineChain,
+  encodeFunctionData,
   getAddress,
   http,
   numberToHex,
@@ -88,11 +92,28 @@ function killGroup(child, signal = "SIGKILL") {
   }
 }
 
+// Anvil spills historical state to $HOME/.foundry/anvil/tmp and does not
+// remove it when killed, so long suites filled the disk (about 1.7 GB per
+// instance). Each instance gets its own throwaway HOME, removed on exit.
+const homes = new Map();
+
+function removeHome(child) {
+  const dir = homes.get(child);
+  if (!dir) return;
+  homes.delete(child);
+  try {
+    fs.rmSync(dir, { recursive: true, force: true });
+  } catch {
+    /* best effort */
+  }
+}
+
 function installHooks() {
   if (hooksInstalled) return;
   hooksInstalled = true;
   process.on("exit", () => {
     for (const c of live) killGroup(c);
+    for (const c of live) removeHome(c);
   });
   for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) {
     process.once(sig, () => {
@@ -141,11 +162,13 @@ async function boot({ port, chainId, accountsN, timeoutMs, opts }) {
   if (opts.balance) argv.push("--balance", String(opts.balance));
   if (opts.args) argv.push(...opts.args);
   let stderr = "";
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "passpay-anvil-home-"));
   const child = spawn(process.execPath, argv, {
     stdio: ["ignore", "ignore", "pipe"],
     detached: true,
-    env: { ...process.env, TARGET_TOOL: "anvil" },
+    env: { ...process.env, TARGET_TOOL: "anvil", HOME: home },
   });
+  homes.set(child, home);
   child.stderr.on("data", (d) => {
     stderr = (stderr + d).slice(-4000);
   });
@@ -156,6 +179,7 @@ async function boot({ port, chainId, accountsN, timeoutMs, opts }) {
   child.once("exit", () => {
     exited = true;
     live.delete(child);
+    removeHome(child);
   });
 
   const url = `http://127.0.0.1:${port}`;
@@ -200,6 +224,36 @@ async function boot({ port, chainId, accountsN, timeoutMs, opts }) {
   });
 
   const rpc = (method, params = []) => publicClient.request({ method, params });
+
+  // Why a tx that simulated fine reverted onchain: the traced revert data,
+  // decoded against the call's ABI when possible, plus gas used and limit.
+  async function revertDetail(hash, abi, gasLimit) {
+    try {
+      const tr = await rpc("debug_traceTransaction", [hash, { tracer: "callTracer" }]);
+      if (process.env.PASSPAY_TRACE_DIR) {
+        const tx = await publicClient.getTransaction({ hash });
+        fs.mkdirSync(process.env.PASSPAY_TRACE_DIR, { recursive: true });
+        fs.writeFileSync(
+          path.join(process.env.PASSPAY_TRACE_DIR, `${hash}.json`),
+          JSON.stringify({ tx, trace: tr }, (_, v) => (typeof v === "bigint" ? v.toString() : v), 2),
+        );
+      }
+      let reason = tr.error ?? "unknown";
+      if (tr.output && tr.output !== "0x") {
+        try {
+          const d = decodeErrorResult({ abi, data: tr.output });
+          reason = `${d.errorName}(${(d.args ?? []).join(", ")})`;
+        } catch {
+          reason += ` data ${tr.output.slice(0, 74)}`;
+        }
+      }
+      const inner = (tr.calls ?? []).filter((c) => c.error).map((c) => `${c.to}: ${c.error}`);
+      const block = await publicClient.getBlock({ blockTag: "latest" });
+      return `: ${reason}; gasUsed ${BigInt(tr.gasUsed)} of ${gasLimit ?? BigInt(tr.gas)}; block ${block.number} ts ${block.timestamp}${inner.length ? `; inner ${inner.join("; ")}` : ""}`;
+    } catch (e) {
+      return ` (no trace: ${e.shortMessage ?? e.message})`;
+    }
+  }
 
   const node = {
     url,
@@ -266,9 +320,20 @@ async function boot({ port, chainId, accountsN, timeoutMs, opts }) {
         account,
         ...(value !== undefined ? { value } : {}),
       });
-      const hash = await node.wallet(account).writeContract(request);
+      // Estimate here and send with a margin, as workers/lib/tx.mjs does.
+      // Leaving the estimate to anvil's eth_sendTransaction occasionally gave
+      // a limit a few thousand gas short under CPU load (traced as out of
+      // gas inside PassEscrow.claim and tally, the E7 and E8 flake).
+      const est = await publicClient.estimateGas({
+        account,
+        to: address,
+        data: encodeFunctionData({ abi, functionName, args }),
+        ...(value !== undefined ? { value } : {}),
+      });
+      const gas = (est * 12n) / 10n + 20_000n;
+      const hash = await node.wallet(account).writeContract({ ...request, gas });
       const receipt = await publicClient.waitForTransactionReceipt({ hash });
-      if (receipt.status !== "success") throw new Error(`${functionName} reverted (${hash})`);
+      if (receipt.status !== "success") throw new Error(`${functionName} reverted (${hash})${await revertDetail(hash, abi, gas)}`);
       return receipt;
     },
     async read({ address, abi, functionName, args = [] }) {

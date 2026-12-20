@@ -18,6 +18,37 @@ import { newSalt } from "../../../sdk/verdict.mjs";
 export const ENVELOPE_VERSION = "passpay.tests-envelope/v1";
 export const SECRET_VERSION = "passpay.tests-secret/v1";
 
+/** The plaintext bundle format the verifier workers run (workers/lib/hidden.mjs). */
+export const BUNDLE_VERSION = "passpay-hidden/v1";
+
+/**
+ * Check that bytes are a runnable hidden bundle:
+ * canonical-JSON {version: "passpay-hidden/v1", argv: [string], files: {path: utf8}}.
+ * `passpay post --hidden <dir>` builds one from a directory. Any other file
+ * would be committed and shared but could never be run, so every verifier
+ * would vote PASS_PUBLIC_ONLY and the buyer would lose the tests bond.
+ * Throws with a reason; returns the parsed bundle.
+ */
+export function checkBundle(bytes) {
+  let b;
+  try {
+    b = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+  } catch {
+    throw new Error(`not a ${BUNDLE_VERSION} bundle (not UTF-8 JSON)`);
+  }
+  if (b?.version !== BUNDLE_VERSION) throw new Error(`not a ${BUNDLE_VERSION} bundle (version field)`);
+  if (!Array.isArray(b.argv) || b.argv.length === 0 || !b.argv.every((x) => typeof x === "string" && x.length > 0))
+    throw new Error("hidden bundle argv must be a non-empty string array");
+  const files = b.files && typeof b.files === "object" && !Array.isArray(b.files) ? Object.entries(b.files) : [];
+  if (files.length === 0 || files.length > 256) throw new Error("hidden bundle needs 1 to 256 files");
+  for (const [p, c] of files) {
+    if (typeof c !== "string") throw new Error(`hidden bundle file ${p} is not text`);
+    if (!p || p.startsWith("/") || p.split("/").some((x) => x === ".." || x === "." || x === "" || x === ".git"))
+      throw new Error(`hidden bundle path not allowed: ${p}`);
+  }
+  return b;
+}
+
 /** Commit to and encrypt a hidden bundle. */
 export function prepareHidden(bundleBytes, { salt = newSalt(), key = newKey() } = {}) {
   const sha = bundleSha256(bundleBytes);
