@@ -1,0 +1,76 @@
+{
+  "description": "Provenance manifest for files copied (vendored) from the agenteconomy repository into protocol/. Vendored files are byte-identical copies or carry a provenance header when adapted. Each entry: path (in this repo), source (path in agenteconomy), commit, sha256 (of the file in this repo), mode (verbatim or adapted).",
+  "repository": "agenteconomy",
+  "commit": "301038f",
+  "files": [
+    {
+      "path": "protocol/sdk/cid.mjs",
+      "source": "src/cid.js",
+      "commit": "301038f",
+      "sha256": "3cf3d3e131a38aee1d8b7f364e562ec15fb2a2013d9a2aee9a9e1d0ac5807812",
+      "mode": "adapted",
+      "unit": "U5",
+      "note": "rawCID and rawBlockDigest rewritten on @noble/hashes and viem; content CID and verification added",
+      "sourceSha256": "e8fd454618ee3ed55ebf2b2a4cfc559a444ca3198afe8e4eb7232b6f6b1db388"
+    },
+    {
+      "path": "protocol/sdk/events.mjs",
+      "source": "src/chain-transport.js",
+      "commit": "301038f",
+      "sha256": "c9d273549a1a07d3ed264df6bd0ca6512ad163633a18aa1afa3ccf6a753e92d0",
+      "mode": "adapted",
+      "unit": "U5",
+      "note": "ReleaseProvider admission pattern (stateless allowlist, loopback-or-HTTPS rule, chainId plus anchor block hash plus code hash pin, admission cache, cool-down) rewritten as a viem transport; scanLogs is new",
+      "sourceSha256": "18c0d096bd165369baaed7148cab9b0bf6628e4abe7188118794b9c8d46dcb6a"
+    },
+    {
+      "path": "protocol/contracts/vendor/Relay.sol",
+      "source": "contracts/Relay.sol",
+      "commit": "301038f",
+      "sha256": "b02ceee175abf0748399035d1d0def8941286640c5c53ccf15498591fab64057",
+      "mode": "verbatim",
+      "unit": "U4",
+      "note": "Relay, RunwaySkill, PoolSkill, TestDollar, ISkill and IPair; byte-identical, never edited"
+    },
+    {
+      "path": "protocol/contracts/vendor/AgentInference.sol",
+      "source": "contracts/AgentInference.sol",
+      "commit": "301038f",
+      "sha256": "8e7e44c93111a6d670556e2ea502d56ae0e1a4b5e512db533c5f8dbce38c9c99",
+      "mode": "verbatim",
+      "unit": "U4",
+      "note": "imports ./Relay.sol, which resolves to the vendored copy; byte-identical, never edited"
+    },
+    {
+      "path": "protocol/workers/lib/journal.mjs",
+      "source": "runtime/journal.mjs",
+      "commit": "301038f",
+      "sha256": "b280d8e2c50ad080e4344b26b7bc06ea6b1500acb8b4a20c6db1496dae90e0dd",
+      "mode": "adapted",
+      "unit": "U6",
+      "note": "readRecord and recordOnce (atomic link plus fsync); records wrapped as {key, value, at} with a key check on read, bigint replacer, Journal class for the PassPay key layout",
+      "sourceSha256": "b52b7260223cc847264bafcefea00a060a6a27353b2ad19ec7db1abc2e60f220"
+    },
+    {
+      "path": "protocol/dapp/src/lib/origin.mjs",
+      "source": "src/release-origin.js",
+      "commit": "301038f",
+      "sha256": "bf3832bb54e42cd3779a3639dac2d6a6a1c64e3b2c60fc09bcd5cb07c24083da",
+      "mode": "verbatim-body",
+      "headerLines": 6,
+      "unit": "U7",
+      "note": "the bytes after the 6 line provenance header are identical to the source file; used to refuse wallet use on shared gateway path origins",
+      "sourceSha256": "560dfcddc2b688a4ed49fa4e2e4ce1d8ac13f51e5e0b51109ffd46551c25bb02"
+    },
+    {
+      "path": "protocol/scripts/package-dapp.mjs",
+      "source": "scripts/package-site.mjs",
+      "commit": "301038f",
+      "sha256": "cae78743eecaedb91ba4ec0104be4c7dfc7e39d3ad77e6bb6ec87843f421f939",
+      "mode": "adapted",
+      "unit": "U7",
+      "note": "simplified: sha256 manifest of the build, check-dist rerun, CAR packing only when ipfs-car is importable (verified by unpack and byte compare), otherwise an exact skip message and no cid",
+      "sourceSha256": "8afcb785aa237fb8952b0692212bae44aa60dde5bbd3cc777e67f0c0f980d700"
+    }
+  ]
+}

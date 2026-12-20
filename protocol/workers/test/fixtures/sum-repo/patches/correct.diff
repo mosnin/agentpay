@@ -1,0 +1,10 @@
+diff --git a/src/sum.js b/src/sum.js
+index 8620661..c1ca312 100644
+--- a/src/sum.js
++++ b/src/sum.js
+@@ -1,4 +1,4 @@
+ // Adds two numbers.
+ export function sum(a, b) {
+-  return a - b;
++  return a + b;
+ }
