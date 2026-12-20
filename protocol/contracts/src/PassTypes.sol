@@ -118,6 +118,7 @@ interface IBondRegistry {
     function asset() external view returns (address);
     function stakeOf(address) external view returns (uint256 total, uint256 locked);
     function freeStake(address) external view returns (uint256);
+    function lockableStake(address) external view returns (uint256); // free + unbonding
     function isVerifier(address) external view returns (bool);
     function isProvider(address) external view returns (bool);
     function encKey(address) external view returns (bytes32);
@@ -153,8 +154,10 @@ interface IVerifierPanel {
     // onlyEscrow. Unlocks every remaining lock of the round.
     function release(uint256 roundId) external;
     // onlyEscrow. Moves at most `cap` in total from the majority's locks to
-    // `to` and unlocks the rest. (README Deviations: "Overturn restitution".)
-    function slashMajority(uint256 roundId, address to, uint256 cap) external;
+    // `to`. The rest of each majority lock is burned to SLASH_SINK when
+    // burnRest is set, else unlocked. (README Deviations: "Overturn
+    // restitution" and Review fixes round 2.)
+    function slashMajority(uint256 roundId, address to, uint256 cap, bool burnRest) external;
     function roundInfo(uint256 roundId)
         external
         view

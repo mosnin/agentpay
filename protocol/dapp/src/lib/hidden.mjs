@@ -45,6 +45,8 @@ export function checkBundle(bytes) {
     if (typeof c !== "string") throw new Error(`hidden bundle file ${p} is not text`);
     if (!p || p.startsWith("/") || p.split("/").some((x) => x === ".." || x === "." || x === "" || x === ".git"))
       throw new Error(`hidden bundle path not allowed: ${p}`);
+    // Same character set the verifier runners accept (offchain-r2-05).
+    if (!/^[A-Za-z0-9_.\-/]+$/.test(p)) throw new Error(`hidden bundle path not allowed: ${JSON.stringify(p)} (use letters, digits, _ - . /)`);
   }
   return b;
 }

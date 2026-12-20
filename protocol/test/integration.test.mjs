@@ -7,9 +7,10 @@
 //
 // I1 happy path, then withdrawToRelay raises Relay credit and AgentInference
 //    available by the owner's split.
-// I2 a buyer appeal overturned 4 of 5: the R1 majority pays the buyer its
-//    appeal fees (capped restitution, README Deviations) in the registry
-//    ledger, the rest of its locks is released, and the job stays Open.
+// I2 a buyer appeal overturned 4 of 5: the R1 majority pays the buyer the
+//    appeal fees it lost (capped restitution, README Deviations) in the
+//    registry ledger, the rest of each PASS->FAIL lock is burned to the sink
+//    (review fixes round 2), and the job stays Open.
 // I3 a RevertingSink deployment: withdrawToRelay restores owed.
 // I4 non-reveal slash and NO_QUORUM refunds end to end.
 // I5 conservation on escrow, registry and grants at every step, and every
@@ -350,14 +351,16 @@ test("I2 a buyer appeal overturned 4 of 5 makes the R1 majority repay the appeal
   assert.equal(ev.args.outcome, OUTCOME.FAIL);
   assert.equal(ev.args.overturned, true);
 
-  // The R1 majority repays the appeal fees (split over its 3 seats) to the
-  // buyer in the registry ledger; the rest of each lock is released.
-  const per = (5n * p.verifierFee) / 3n;
+  // The R1 majority repays the appeal fees the buyer lost (4 paid seats,
+  // split over its 3 seats) in the registry ledger. A PASS->FAIL overturn is
+  // provable (both rounds judged the same inputs), so the rest of each lock
+  // is burned to the sink (review fixes round 2).
+  const per = (4n * p.verifierFee) / 3n;
   assert.ok(per < lockR1);
   assert.equal(await rd(ctx.registry, "owed", [acct.buyer]), 3n * per);
   for (const m of r1.members) {
     const [stake, locked] = await rd(ctx.registry, "stakeOf", [m]);
-    assert.equal(stake, stakeBefore[m] - per, `R1 member ${m} slashed its share`);
+    assert.equal(stake, stakeBefore[m] - lockR1, `R1 member ${m} lost its whole lock`);
     assert.equal(locked, 0n);
   }
   for (const m of r2.members) assert.equal((await rd(ctx.registry, "stakeOf", [m]))[1], 0n, "R2 locks released");

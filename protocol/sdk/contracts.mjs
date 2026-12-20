@@ -24,7 +24,7 @@ export const WRITE_FUNCTIONS = Object.freeze({
   escrow: [
     "postJob", "tallyBaseline", "submit", "sealKey", "shareTests", "tally", "appeal", "tallyAppeal",
     "claim", "reopenUnclaimed", "finalizeFail", "requestCancel", "finalizeCancel", "refundExpired",
-    "revealHiddenTests", "forfeitTestsBond", "withdraw", "withdrawToRelay",
+    "revealHiddenTests", "forfeitTestsBond", "withdraw", "withdrawToRelay", "advanceScan",
   ],
   registry: [
     "register", "addStake", "requestUnbond", "withdrawUnbonded", "setKey", "setMeta", "refreshLink", "withdraw",
@@ -328,4 +328,39 @@ export async function drawArgs(publicClient, panel, roundId, { fromBlock = 0n } 
   const out = drawArgsFromEvents(logs.map((l) => ({ eventName: "DrawSnapshot", args: l.args })), roundId);
   if (!out) throw new Error(`no DrawSnapshot event for round ${roundId}`);
   return out;
+}
+
+/** Terminal submission statuses (Claimed, Lapsed, FailedFinal, Inconclusive). */
+const TERMINAL_SUB_CODES = new Set([6, 7, 8, 9]);
+
+/**
+ * The claim window of a submission as PassEscrow computes it: the head of the
+ * job's claim-priority queue (the first non-terminal submission, found by
+ * walking from the stored scan pointer) and
+ * claimBy = max(claimDeadline, scanAt' + windows.claim), where scanAt' folds
+ * the terminal times of the submissions the walk passes. claim needs
+ * isHead && now <= claimBy; reopenUnclaimed on an open job needs
+ * isHead && now > claimBy. `behind` is how many terminal submissions the
+ * stored pointer still has to pass (advanceScan can save that walk).
+ * @param {any} publicClient
+ * @param {{ address: string, abi: any[] }} escrow
+ * @param {bigint|number} subId
+ * @returns {Promise<{ head: bigint|null, isHead: boolean, claimBy: bigint, behind: number, jobId: bigint }>}
+ */
+export async function claimWindow(publicClient, escrow, subId) {
+  const read = (functionName, args) => publicClient.readContract({ address: escrow.address, abi: escrow.abi, functionName, args });
+  const s = await read("sub", [BigInt(subId)]);
+  const j = await read("job", [s.jobId]);
+  const ids = await read("subsOf", [s.jobId]);
+  let i = Number(j.scan);
+  let at = BigInt(j.scanAt);
+  for (; i < ids.length; i++) {
+    const x = await read("sub", [ids[i]]);
+    if (!TERMINAL_SUB_CODES.has(Number(x.status))) break;
+    if (BigInt(x.doneAt) > at) at = BigInt(x.doneAt);
+  }
+  const head = i < ids.length ? BigInt(ids[i]) : null;
+  const a = BigInt(s.claimDeadline);
+  const b = at + BigInt(j.w.claim);
+  return { head, isHead: head === BigInt(subId), claimBy: a > b ? a : b, behind: i - Number(j.scan), jobId: BigInt(s.jobId) };
 }

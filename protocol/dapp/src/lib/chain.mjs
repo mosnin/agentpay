@@ -179,6 +179,7 @@ export function foldEvents(events) {
           cancelAt: 0,
           completedAt: 0,
           winner: null,
+          lastFail: null,
           subs: [],
           testsSettled: big(a.testsBond) === 0n,
           hiddenRevealed: null,
@@ -248,6 +249,7 @@ export function foldEvents(events) {
         } else {
           sub.status = "Inconclusive";
           sub.verdict = o;
+          sub.doneAt = ts;
         }
         sub.talliedAt = ts;
         break;
@@ -276,14 +278,23 @@ export function foldEvents(events) {
           sub.claimDeadline = ts + (j?.windows.claim ?? 0);
         } else {
           sub.status = "FailedFinal"; // FailFinal is emitted just before; keep it terminal
+          sub.doneAt = sub.doneAt ?? ts;
         }
         break;
       }
-      case "FailFinal":
-        if (s.subs[String(a.subId)]) s.subs[String(a.subId)].status = "FailedFinal";
+      case "FailFinal": {
+        const sub = s.subs[String(a.subId)];
+        if (!sub) break;
+        sub.status = "FailedFinal";
+        sub.doneAt = ts;
+        // The escrow remembers the latest failed submission of a job with
+        // hidden tests: expiry and cancel then wait for the reveal.
+        const j = s.jobs[sub.jobId];
+        if (j && j.hiddenTestsHash && j.hiddenTestsHash !== ZERO_HASH) j.lastFail = sub.subId;
         break;
+      }
       case "Lapsed":
-        if (s.subs[String(a.subId)]) s.subs[String(a.subId)].status = "Lapsed";
+        if (s.subs[String(a.subId)]) Object.assign(s.subs[String(a.subId)], { status: "Lapsed", doneAt: ts });
         break;
       case "Completed": {
         const j = s.jobs[String(a.jobId)];
@@ -295,6 +306,7 @@ export function foldEvents(events) {
         const sub = s.subs[String(a.subId)];
         if (sub) {
           sub.status = "Claimed";
+          sub.doneAt = ts;
           sub.key = a.key;
           if (j && sub.verdict === OUTCOME.PASS_PUBLIC_ONLY) j.testsSettled = true;
         }
@@ -304,11 +316,16 @@ export function foldEvents(events) {
         if (s.jobs[String(a.jobId)]) s.jobs[String(a.jobId)].cancelAt = num(a.cancelAt);
         break;
       case "Cancelled":
-        if (s.jobs[String(a.jobId)]) Object.assign(s.jobs[String(a.jobId)], { status: "Cancelled", testsSettled: true });
+      case "Expired": {
+        // After a failed submission on a hidden-test job the testsBond waits
+        // for the reveal (or forfeit), measured from now.
+        const j = s.jobs[String(a.jobId)];
+        if (!j) break;
+        j.status = e.eventName;
+        if (j.lastFail) j.completedAt = ts;
+        else j.testsSettled = true;
         break;
-      case "Expired":
-        if (s.jobs[String(a.jobId)]) Object.assign(s.jobs[String(a.jobId)], { status: "Expired", testsSettled: true });
-        break;
+      }
       case "HiddenTestsRevealed": {
         const j = s.jobs[String(a.jobId)];
         if (j) {
@@ -560,7 +577,7 @@ export function jobActions(state, jobId, ctx) {
     });
   }
 
-  if (j.status === "Completed" && hidden && !j.testsSettled) {
+  if (["Completed", "Cancelled", "Expired"].includes(j.status) && hidden && !j.testsSettled) {
     const end = j.completedAt + CONSTANTS.HIDDEN_REVEAL_WINDOW;
     if (isController && now <= end)
       act(out, {
@@ -574,6 +591,7 @@ export function jobActions(state, jobId, ctx) {
   }
 
   // Submissions, in order. Claim priority: every earlier one must be terminal.
+  const windows = claimWindows(state, jobId);
   let earlierLive = false;
   for (const sid of j.subs) {
     const sub = state.subs[sid];
@@ -631,26 +649,57 @@ export function jobActions(state, jobId, ctx) {
     }
     if (sub.status === "Passed") {
       const final = isFinalPass(sub, now);
+      // The escrow's window (dapp-decentral-r2-01): only the head of the
+      // claim queue can claim or lapse, until max(claimDeadline, scanAt + claim).
+      const claimBy = windows[sid]?.claimBy ?? sub.claimDeadline;
       if (mine) {
         let reason = "";
         if (j.status !== "Open") reason = "job is no longer open";
         else if (!final) reason = "challenge window still open";
-        else if (now > sub.claimDeadline) reason = "claim deadline passed";
         else if (earlierLive) reason = "an earlier submission is still live (claim priority)";
+        else if (now > claimBy) reason = "claim window over";
         act(out, {
           key: `claim:${sid}`, label: `Claim reward for submission ${sid}`, who: "provider", target: "escrow", fn: "claim", args: [subId], subId: sid,
-          needs: "patchKey", enabled: reason === "", reason, opensAt: sub.round2 ? undefined : sub.challengeEnd, closesAt: sub.claimDeadline,
+          needs: "patchKey", enabled: reason === "", reason, opensAt: sub.round2 ? undefined : sub.challengeEnd, closesAt: claimBy,
         });
       }
-      const lapsable = j.status !== "Open" || now > sub.claimDeadline;
+      let lapseReason = "";
+      if (j.status === "Open") {
+        if (earlierLive) lapseReason = "an earlier submission is still live (claim priority)";
+        else if (now <= claimBy) lapseReason = "claim window not over";
+      }
       act(out, {
         key: `reopenUnclaimed:${sid}`, label: `Close unclaimed submission ${sid}`, who: "anyone", target: "escrow", fn: "reopenUnclaimed", args: [subId], subId: sid,
-        enabled: lapsable, reason: lapsable ? "" : "claim deadline not reached", opensAt: sub.claimDeadline + 1,
+        enabled: lapseReason === "", reason: lapseReason, opensAt: claimBy + 1,
       });
     }
     if (sub.status === "Claimed" && sub.key)
       act(out, { key: `decrypt:${sid}`, label: `Decrypt patch of submission ${sid}`, who: "anyone", target: "local", fn: "decryptPatch", args: [sid], subId: sid });
     if (!TERMINAL_SUB.has(sub.status)) earlierLive = true;
+  }
+  return out;
+}
+
+/**
+ * Claim windows of a job's submissions as PassEscrow computes them: for each
+ * submission, whether it is the head of the claim-priority queue (every
+ * earlier submission terminal) and claimBy = max(claimDeadline, the latest
+ * terminal time among earlier submissions + windows.claim).
+ * @returns {Record<string, { isHead: boolean, claimBy: number }>}
+ */
+export function claimWindows(state, jobId) {
+  const j = state.jobs[String(jobId)];
+  const out = {};
+  if (!j) return out;
+  let scanAt = 0;
+  let earlierLive = false;
+  for (const sid of j.subs) {
+    const sub = state.subs[sid];
+    if (!sub) continue;
+    const terminal = TERMINAL_SUB.has(sub.status);
+    out[sid] = { isHead: !earlierLive && !terminal, claimBy: Math.max(sub.claimDeadline ?? 0, scanAt + j.windows.claim) };
+    if (!terminal) earlierLive = true;
+    else if (!earlierLive) scanAt = Math.max(scanAt, sub.doneAt ?? 0);
   }
   return out;
 }

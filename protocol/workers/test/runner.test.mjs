@@ -267,3 +267,75 @@ test("R-offchain-09: hidden-run output is not copied into the pinned logs", asyn
   assert.doesNotMatch(r.logs, /sum handles negatives/, "hidden test names stay out of the logs");
   assert.doesNotMatch(r.logs, /sum\(-4, 1\)/, "hidden test source stays out of the logs");
 });
+
+// ---------------------------------------------------------------------------
+// Regression tests for the round-2 offchain review (offchain-r2-01..03, 05).
+// ---------------------------------------------------------------------------
+import { decodeBundle } from "../lib/hidden.mjs";
+import { runBudgetSec } from "../../sdk/terms.mjs";
+
+test("R-offchain-r2-01: patched code cannot stub node:assert to pass the hidden tests", async () => {
+  const stub = [
+    'import assert from "node:assert";',
+    'for (const k of ["equal", "strictEqual", "deepEqual", "deepStrictEqual", "ok"]) { try { assert[k] = () => {}; } catch {} try { if (assert.strict) assert.strict[k] = () => {}; } catch {} }',
+  ].join("\n");
+  const r = await run({ repoDir: repo.dir, commit: repo.commit, patch: SUM_FIX(stub), terms, hiddenBundle: hidden });
+  assert.equal(r.verdict, VERDICT.FAIL, `${r.reason} ${JSON.stringify(r.runs)}`);
+  for (const s of r.runs) assert.equal(s["(hidden)"], "fail");
+});
+
+test("R-offchain-r2-02: patched code that swaps a repository directory for a symlink is a FAIL, not the buyer's mismatch", async () => {
+  const files = {
+    "test/hidden.test.mjs": 'import { test } from "node:test"; import assert from "node:assert"; import { sum } from "../src/sum.js"; test("neg", () => assert.equal(sum(-4, 1), -3));\n',
+  };
+  const bytes = encodeBundle({ argv: ["node", "--test", "--test-reporter=tap", "test/hidden.test.mjs"], files });
+  const salt = `0x${"07".repeat(32)}`;
+  const t = fixtureTerms({ url: repo.dir, commit: repo.commit, hiddenHash: hiddenTestsCommit(salt, bytes), overrides: { setup: [["node", "src/sum.js"]] } });
+  // (a) at setup time
+  const swap = [
+    'import fs from "node:fs";',
+    'if (process.argv[1] && process.argv[1].endsWith("sum.js") && !fs.existsSync("test.real")) { fs.renameSync("test", "test.real"); fs.symlinkSync("test.real", "test"); }',
+  ].join("\n");
+  const r = await run({ repoDir: repo.dir, commit: repo.commit, patch: SUM_FIX(swap), terms: t, hiddenBundle: { bytes, salt } });
+  assert.equal(r.verdict, VERDICT.FAIL, `${r.reason} ${r.hidden}`);
+  assert.notEqual(r.hidden, "mismatch");
+  // (b) a repository directory that is a real directory at the commit but
+  // not on disk after the patch counts against the patch too.
+  const t2 = fixtureTerms({ url: repo.dir, commit: repo.commit, hiddenHash: hiddenTestsCommit(salt, bytes), overrides: { protectedGlobs: ["package.json"] } });
+  const viaPatch = `${readPatch("correct")}diff --git a/test/sum.test.mjs b/test/sum.test.mjs
+deleted file mode 100644
+--- a/test/sum.test.mjs
++++ /dev/null
+@@ -1,${fs.readFileSync(path.join(repo.dir, "test/sum.test.mjs"), "utf8").split("\n").length - 1} +0,0 @@
+${fs.readFileSync(path.join(repo.dir, "test/sum.test.mjs"), "utf8").split("\n").slice(0, -1).map((l) => `-${l}`).join("\n")}
+diff --git a/test b/test
+new file mode 120000
+--- /dev/null
++++ b/test
+@@ -0,0 +1 @@
++src
+\\ No newline at end of file
+`;
+  const r2 = await run({ repoDir: repo.dir, commit: repo.commit, patch: viaPatch, terms: t2, hiddenBundle: { bytes, salt } });
+  assert.equal(r2.verdict, VERDICT.FAIL, `${r2.reason} ${r2.hidden} ${r2.logs.slice(0, 2000)}`);
+});
+
+test("R-offchain-r2-03: terms whose run budget exceeds the commit window are invalid, and the runner stops at its deadline", async () => {
+  assert.equal(runBudgetSec(terms), 3 * 60 * 2, "(setup + runs) x timeoutSec, twice with hidden tests");
+  const slow = { ...terms, timeoutSec: 300 };
+  assert.ok(validateTerms(slow).errors.some((e) => /timeoutSec/.test(e)), "900 s of hidden and public runs do not fit a 600 s commit window");
+  // A hanging patch with a deadline 2 s away: the runner returns at once.
+  const hang = SUM_FIX("for (;;) {}");
+  const t0 = Date.now();
+  const r = await run({ repoDir: repo.dir, commit: repo.commit, patch: hang, terms: { ...terms, timeoutSec: 30 }, deadline: Date.now() + 2000 });
+  assert.ok(Date.now() - t0 < 15_000, `returned in ${Date.now() - t0} ms`);
+  assert.equal(r.verdict, VERDICT.FLAKY);
+  assert.equal(r.reason, "deadline");
+});
+
+test("R-offchain-r2-05: hidden paths with characters a docker volume spec cannot carry are rejected", () => {
+  const ok = encodeBundle({ argv: ["node", "--test"], files: { "test/a-b_c.1.test.mjs": "" } });
+  assert.doesNotThrow(() => decodeBundle(ok));
+  for (const bad of ["test/a:b.txt", "test/a,b.txt", "test/a\nb.txt", "test/a b.txt"])
+    assert.throws(() => decodeBundle(encodeBundle({ argv: ["node", "--test"], files: { [bad]: "" } })), /not allowed/, bad);
+});

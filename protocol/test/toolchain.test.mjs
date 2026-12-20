@@ -55,7 +55,7 @@ test("protocol build emits abi.json with the U1 contracts and the frozen interfa
     ],
   );
   const slash = abis.IVerifierPanel.find((f) => f.name === "slashMajority");
-  assert.deepEqual(slash.inputs.map((i) => `${i.type} ${i.name}`), ["uint256 roundId", "address to", "uint256 cap"]);
+  assert.deepEqual(slash.inputs.map((i) => `${i.type} ${i.name}`), ["uint256 roundId", "address to", "uint256 cap", "bool burnRest"]); // round 2 review fixes
   const get = abis.IRelayView.find((f) => f.name === "get");
   assert.equal(get.outputs[0].components.length, 10, "Relay Agent struct has 10 fields");
   assert.equal(get.outputs[0].components[3].components.length, 9, "Relay Terms struct has 9 fields");

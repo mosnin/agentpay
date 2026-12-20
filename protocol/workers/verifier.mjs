@@ -6,12 +6,21 @@
 //      match the onchain job (asset, amounts, hidden hash, deadline, windows);
 //   2. for a submission round, open this member's KeySealed envelope to get K,
 //      check keccak256(K) == keyCommit, fetch the ciphertext by patchCID, check
-//      sha256 == ciphertextHash and decrypt. Anything that fails is a FAIL
-//      vote (undecryptable patch);
+//      sha256 == ciphertextHash and decrypt. A ciphertext that does not match
+//      its hash or does not decrypt under the committed K is a FAIL (anyone
+//      holding K can check it). A missing or wrong K, or a patch that cannot
+//      be fetched by the margin, is the provider's input fault: FLAKY in
+//      round 1 and in the provider's own appeal, FAIL in a buyer's appeal
+//      (inputFaultVerdict). So an honest round-1 FAIL always means "had the
+//      patch and it failed", which makes a later FAIL->PASS overturn provable
+//      (README Review fixes round 2);
 //   3. open this member's TestsShared envelope when the job commits to hidden
 //      tests (missing or mismatched bundle: the runner votes PASS_PUBLIC_ONLY);
-//   4. run the runner, pin the logs, compute resultHash, JOURNAL the verdict and
-//      salt, then commitVote before commitEnd and revealVote after commitEnd;
+//   4. run the runner with a deadline just before commitEnd (reaching it is
+//      FLAKY, or FAIL in a buyer's appeal), pin the logs, compute resultHash,
+//      JOURNAL the verdict and salt, then commitVote before commitEnd and
+//      revealVote after commitEnd. Evaluations run in the background, so one
+//      long run never holds up the commits and reveals of other rounds;
 //   5. opportunistically run the keeper pass (draw, reanchor, abandon, tally*,
 //      finalizeFail, reopenUnclaimed, refundExpired, ...).
 // If the terms cannot be fetched or do not match by the wait margin, the
@@ -20,12 +29,18 @@
 // Inconclusive. It does not abstain, because abstaining costs the member its
 // whole seat lock for a fault the buyer controls (README Deviations,
 // "Unusable terms vote FLAKY").
-// In an appeal round against a PASS_PUBLIC_ONLY verdict the verifier ignores
-// TestsShared: a buyer that withheld the hidden bundle in round 1 cannot
-// contest on hidden-test grounds (SPEC, hidden tests).
+// In an appeal round against a PASS_PUBLIC_ONLY verdict the verifier uses the
+// hidden bundle only if the buyer shared it to round 1 before round 1's
+// commit end (a TestsShared event for round 1 in a block at or before that
+// time). A buyer that withheld the bundle in round 1 cannot contest on
+// hidden-test grounds, and a round-1 majority cannot dodge a delivered bundle
+// by claiming it was missing (appealUsesBundle, README Review fixes round 2).
 //
 // CLI: node protocol/workers/verifier.mjs --network <json> --key-env VERIFIER_KEY --store <dir|kubo-url>
-//        [--journal <dir>] [--register-stake <wei>] [--runner local|docker] [--interval-ms 2000] [--no-keeper]
+//        [--journal <dir>] [--register-stake <wei>] [--runner docker|local --unsafe-local-runner]
+//        [--interval-ms 2000] [--no-keeper]
+// The default runner is runner-docker. runner-local runs poster and provider
+// code unsandboxed next to the key, so it needs --unsafe-local-runner.
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { getAddress, keccak256, zeroHash } from "viem";
@@ -38,7 +53,7 @@ import { createSender } from "./lib/tx.mjs";
 import { decodeShare } from "./lib/hidden.mjs";
 import {
   accountFromKeyEnv, assertLocalChain, chainNow, contractHandles, loadAbis, loadNetwork, makeClients, makeLogger,
-  openStore, parseArgs, runCli,
+  openStore, parseArgs, runCli, UsageError,
 } from "./lib/context.mjs";
 import { KEEPER_FUNCTIONS, KeeperState, keeperPass, ROUND } from "./keeper.mjs";
 import runnerLocal from "./runner-local.mjs";
@@ -63,6 +78,36 @@ export function verifierAllow(c) {
 export function isAppealOfPublicOnly(sub, roundId) {
   return BigInt(sub.round2) !== 0n && BigInt(sub.round2) === BigInt(roundId) && Number(sub.verdict) === VERDICT.PASS_PUBLIC_ONLY;
 }
+
+/**
+ * True when the hidden bundle may be used in round `roundId` of `sub`: always
+ * in round 1; in an appeal of PASS_PUBLIC_ONLY only when the buyer shared the
+ * bundle to round 1 before round 1's commit end.
+ * @param {{ round2: bigint|number, verdict: number }} sub
+ * @param {bigint|number} roundId
+ * @param {{ round1ShareTimes?: (bigint|number)[], round1CommitEnd?: bigint|number }} r1
+ */
+export function appealUsesBundle(sub, roundId, { round1ShareTimes = [], round1CommitEnd = 0n } = {}) {
+  if (!isAppealOfPublicOnly(sub, roundId)) return true;
+  return round1ShareTimes.some((t) => BigInt(t) <= BigInt(round1CommitEnd));
+}
+
+/**
+ * The vote for a provider input fault (no or wrong key envelope, patch not
+ * fetchable, deadline reached): FAIL in an appeal the buyer brought against a
+ * pass (the provider is the defendant and must deliver), FLAKY otherwise
+ * (round 1 or the provider's own appeal), so the fault never turns into a
+ * FAIL that an appeal could later overturn.
+ * @param {{ round2: bigint|number, appellant: string, provider: string }} sub
+ */
+export function inputFaultVerdict(sub, roundId) {
+  const buyerAppeal = BigInt(sub.round2) !== 0n && BigInt(sub.round2) === BigInt(roundId) &&
+    getAddress(sub.appellant) !== getAddress(sub.provider);
+  return buyerAppeal ? VERDICT.FAIL : VERDICT.FLAKY;
+}
+
+/** Seconds before commitEnd at which a running evaluation is cut off. */
+export const COMMIT_MARGIN_SEC = 30;
 
 /** The vote for terms that cannot be fetched or do not match by the margin. */
 export function unusableTermsResult() {
@@ -164,6 +209,7 @@ export async function createVerifier(o) {
   async function termsFor(jobId) {
     const key = String(jobId);
     if (termsCache.has(key)) return termsCache.get(key);
+    if (o.termsLoader) return o.termsLoader(jobId); // tests only
     const posted = follower.find("JobPosted", (a) => a.jobId === BigInt(jobId))[0];
     if (!posted) throw new Error(`no JobPosted event for job ${jobId}`);
     const job = await read(c.escrow, "job", [BigInt(jobId)]);
@@ -215,10 +261,12 @@ export async function createVerifier(o) {
     }
     const { secretKey } = await encKeys();
     const index = members.findIndex((m) => getAddress(m) === me);
-    const direct = (reason) => ({ verdict: VERDICT.FAIL, reason, runs: [], logs: `# no test run: ${reason}` });
+    const direct = (reason, verdict = VERDICT.FAIL) => ({ verdict, reason, runs: [], logs: `# no test run: ${reason}` });
+    // Wall-clock deadline for the runner: just before commitEnd.
+    const deadline = Date.now() + Number(commitEnd - now - BigInt(COMMIT_MARGIN_SEC)) * 1000;
     let res;
     if (baseline) {
-      res = await runner.run({ repoUrl: terms.repo.url, commit: terms.repo.commit, patch: null, terms, log });
+      res = await runner.run({ repoUrl: terms.repo.url, commit: terms.repo.commit, patch: null, terms, log, deadline });
     } else {
       const subId = subRef;
       const sub = await read(c.escrow, "sub", [subId]);
@@ -255,14 +303,26 @@ export async function createVerifier(o) {
         }
       }
       if (failure) {
-        log(`round ${roundId}: patch unusable (${failure}), voting FAIL`);
-        res = direct(failure);
+        // Only a ciphertext that fails its hash or its committed key is a
+        // definite FAIL; the rest is the provider's input fault.
+        const definite = failure === "ciphertext_hash_mismatch" || failure === "undecryptable";
+        const verdict = definite ? VERDICT.FAIL : inputFaultVerdict(sub, roundId);
+        log(`round ${roundId}: patch unusable (${failure}), voting ${VERDICT_NAME[verdict]}`);
+        res = direct(failure, verdict);
       } else {
         let hiddenBundle = null;
-        // An appeal against PASS_PUBLIC_ONLY is judged without the bundle.
-        const appealOfPublicOnly = isAppealOfPublicOnly(sub, roundId);
-        if (appealOfPublicOnly) log(`round ${roundId}: appeal of a PASS_PUBLIC_ONLY verdict, hidden bundle ignored`);
-        if (BigInt(terms.hiddenTests?.hash ?? zeroHash) !== 0n && !appealOfPublicOnly) {
+        // An appeal against PASS_PUBLIC_ONLY uses the bundle only if it was
+        // delivered to round 1 in time.
+        let useBundle = true;
+        if (isAppealOfPublicOnly(sub, roundId)) {
+          const r1 = await read(c.panel, "roundInfo", [sub.round1]);
+          const shares = follower.find("TestsShared", (a) => a.roundId === BigInt(sub.round1));
+          const times = [];
+          for (const ev of shares) times.push((await publicClient.getBlock({ blockNumber: ev.blockNumber })).timestamp);
+          useBundle = appealUsesBundle(sub, roundId, { round1ShareTimes: times, round1CommitEnd: r1[3] });
+          log(`round ${roundId}: appeal of a PASS_PUBLIC_ONLY verdict, hidden bundle ${useBundle ? "was delivered to round 1: used" : "was not delivered to round 1: ignored"}`);
+        }
+        if (BigInt(terms.hiddenTests?.hash ?? zeroHash) !== 0n && useBundle) {
           const shared = follower.find("TestsShared", (a) => a.roundId === BigInt(roundId));
           let payload = null;
           for (const ev of shared) {
@@ -276,7 +336,8 @@ export async function createVerifier(o) {
             hiddenBundle = got.bundle;
           }
         }
-        res = await runner.run({ repoUrl: terms.repo.url, commit: terms.repo.commit, patch, terms, hiddenBundle, log });
+        res = await runner.run({ repoUrl: terms.repo.url, commit: terms.repo.commit, patch, terms, hiddenBundle, log, deadline });
+        if (res.reason === "deadline") res = { ...res, verdict: inputFaultVerdict(sub, roundId) };
       }
     }
     return finishEval(roundId, res);
@@ -314,8 +375,25 @@ export async function createVerifier(o) {
       }
       let prepared = await journal.get(roundId, "vote");
       if (!prepared) {
-        const ev = await evaluate(roundId, members, BigInt(commitEnd), now);
-        if (!ev) return; // wait for inputs
+        // Evaluate in the background so a long run never blocks the
+        // commits and reveals of other rounds (offchain-r2-03).
+        if (st.evaluating) return;
+        let ev = st.evaluated;
+        st.evaluated = null;
+        if (!ev) {
+          const job = evaluate(roundId, members, BigInt(commitEnd), now)
+            .then((x) => {
+              st.evaluated = x;
+            })
+            .catch((e) => log(`round ${roundId}: evaluation failed: ${e.shortMessage ?? e.message}`))
+            .finally(() => {
+              st.evaluating = null;
+              inflight.delete(job);
+            });
+          st.evaluating = job;
+          inflight.add(job);
+          return;
+        }
         if (ev.abstain) {
           if (!st.abstained) log(`round ${roundId}: not voting: ${ev.abstain}`);
           st.abstained = true;
@@ -361,6 +439,12 @@ export async function createVerifier(o) {
     }
   }
 
+  const inflight = new Set();
+  /** Wait for every background evaluation to settle. */
+  async function idle() {
+    while (inflight.size) await Promise.allSettled([...inflight]);
+  }
+
   let busy = null;
   async function tickOnce() {
     const fresh = await follower.poll();
@@ -384,7 +468,7 @@ export async function createVerifier(o) {
     }
   }
 
-  return { address: me, tick, ensureRegistered, encKeys, log, journal, rounds };
+  return { address: me, tick, idle, ensureRegistered, encKeys, log, journal, rounds };
 }
 
 /**
@@ -399,16 +483,39 @@ export async function startVerifier(o) {
   return { address: v.address, tick: v.tick, stop: handle.stop, verifier: v };
 }
 
+/**
+ * The verifier CLI's runner: runner-docker by default. runner-local runs the
+ * poster's and provider's code unsandboxed as the verifier's user, where it
+ * can read the verifier key from /proc (offchain-r2-04), so it is refused
+ * unless --unsafe-local-runner is given.
+ */
+export async function pickVerifierRunner(flags) {
+  const name = flags.runner ?? "docker";
+  if (name === "docker") return (await import("./runner-docker.mjs")).default;
+  if (name !== "local") throw new UsageError("--runner must be docker or local");
+  if (!flags["unsafe-local-runner"])
+    throw new UsageError("--runner local runs untrusted code next to the verifier key; pass --unsafe-local-runner to accept that (TEST ONLY)");
+  console.log("WARNING: runner-local is TEST ONLY (no sandbox, no network isolation). The verifier key is exposed to the code it runs.");
+  return runnerLocal;
+}
+
 async function main(argv) {
-  const { flags } = parseArgs(argv, { booleans: ["no-keeper"] });
+  const { flags } = parseArgs(argv, { booleans: ["no-keeper", "unsafe-local-runner"] });
+  const runner = await pickVerifierRunner(flags);
+  if (runner.name === "runner-docker") {
+    const d = (await import("./runner-docker.mjs")).dockerAvailable();
+    if (!d.ok) throw new UsageError(`runner-docker unavailable (${d.reason}); refusing to vote without a sandbox`);
+  }
   const network = loadNetwork(flags.network);
   const account = accountFromKeyEnv(flags["key-env"]);
+  // The key now lives in the account object only. (Child processes never
+  // see it: runners pass a stripped environment. /proc/<pid>/environ still
+  // shows the initial environment, which is why runner-local needs
+  // --unsafe-local-runner.)
+  delete process.env[flags["key-env"]];
   const store = openStore(flags.store);
   const { publicClient } = makeClients({ network });
   assertLocalChain(await publicClient.getChainId());
-  let runner = runnerLocal;
-  if (flags.runner === "docker") runner = (await import("./runner-docker.mjs")).default;
-  else console.log("WARNING: runner-local is TEST ONLY (no network isolation). Use --runner docker in production.");
   console.log("PassPay verifier. UNAUDITED / TESTNET ONLY. Local anvil only.");
   const v = await startVerifier({
     network,

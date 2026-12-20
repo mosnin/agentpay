@@ -26,7 +26,7 @@ const INITIAL = {
   testArgv: "node --test --test-reporter=tap",
   required: "",
   protectedGlobs: "test/**\npackage.json",
-  timeoutSec: "600",
+  timeoutSec: "60",
   maxPatchBytes: "200000",
   image: "",
   reward: "0.1",
@@ -203,7 +203,7 @@ export function PostJob() {
             </div>
             <Field
               label="Hidden tests bundle (optional)"
-              hint="Committed as keccak256(abi.encode(salt, sha256(bundle))). Every drawn committee sees it, so leakage grows with each submission. You must reveal it within 3 days of completion or forfeit the tests bond."
+              hint="Committed as keccak256(abi.encode(salt, sha256(bundle))). Every drawn committee sees it, so leakage grows with each submission. You must reveal it within 3 days of completion, or of expiry or cancellation after any failed submission, or forfeit the tests bond. UNAUDITED v1 limit: hidden tests run in the same process as the patch; the runner freezes node:assert and node:test, but a hostile patch can still forge test output, so do not rely on hidden tests alone against an adversarial provider."
             >
               <input type="file" className="block text-xs" onChange={onHiddenFile} />
             </Field>

@@ -69,8 +69,8 @@ contract MockEscrowCaller {
         panel.release(roundId);
     }
 
-    function slashMajority(uint256 roundId, address to, uint256 cap) external {
-        panel.slashMajority(roundId, to, cap);
+    function slashMajority(uint256 roundId, address to, uint256 cap, bool burnRest) external {
+        panel.slashMajority(roundId, to, cap, burnRest);
     }
 
     function lastMajority() external view returns (address[] memory) {

@@ -259,9 +259,22 @@ contract BondRegistry is IBondRegistry {
     // Panel-only stake operations
     // ------------------------------------------------------------------
 
+    /// Unbonding stake stays lockable until it is withdrawn: when free stake
+    /// is short, the shortfall is moved back from unbonding into stake and
+    /// locked, so requestUnbond after a draw snapshot cannot leave a drawn
+    /// member with a smaller seat lock (README Review fixes round 2).
     function lock(address v, uint256 amt) external onlyPanel {
         Member storage m = members[v];
-        if (amt > m.stake - m.locked) revert InsufficientFree();
+        uint256 free = m.stake - m.locked;
+        if (amt > free) {
+            uint256 d = amt - free;
+            if (d > m.unbonding) revert InsufficientFree();
+            m.unbonding -= d;
+            totalUnbonding -= d;
+            m.stake += d;
+            totalStake += d;
+            _syncVerifier(v);
+        }
         m.locked += amt;
         emit Locked(v, amt);
     }
@@ -299,6 +312,12 @@ contract BondRegistry is IBondRegistry {
     function freeStake(address a) public view returns (uint256) {
         Member storage m = members[a];
         return m.stake - m.locked;
+    }
+
+    /// @notice Stake a lock can still take: free stake plus unbonding stake.
+    function lockableStake(address a) external view returns (uint256) {
+        Member storage m = members[a];
+        return m.stake - m.locked + m.unbonding;
     }
 
     function isVerifier(address a) external view returns (bool) {

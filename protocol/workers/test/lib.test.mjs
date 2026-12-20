@@ -134,3 +134,101 @@ test("R-gt-02/03: appeals of PASS_PUBLIC_ONLY ignore the bundle; unusable terms 
   assert.equal(v.verdict, VERDICT.FLAKY);
   assert.equal(v.reason, "terms_unavailable");
 });
+
+// ---------------------------------------------------------------------------
+// Regression tests for the round-2 review (game-theory-r2-02, game-theory-r2-03,
+// offchain-r2-03, offchain-r2-04).
+// ---------------------------------------------------------------------------
+import { appealUsesBundle, createVerifier, inputFaultVerdict, pickVerifierRunner } from "../verifier.mjs";
+import { decodeFunctionData, zeroHash } from "viem";
+import { privateKeyToAccount } from "viem/accounts";
+import { loadAbis as loadWorkerAbis } from "./../lib/context.mjs";
+
+test("R-gt-r2-02: an appeal of PASS_PUBLIC_ONLY uses the bundle when it was shared to round 1 before its commit end", () => {
+  const sub = { round1: 4n, round2: 9n, verdict: VERDICT.PASS_PUBLIC_ONLY };
+  assert.equal(appealUsesBundle(sub, 9n, { round1ShareTimes: [100n], round1CommitEnd: 150n }), true, "delivered in time");
+  assert.equal(appealUsesBundle(sub, 9n, { round1ShareTimes: [200n], round1CommitEnd: 150n }), false, "shared too late");
+  assert.equal(appealUsesBundle(sub, 9n, { round1ShareTimes: [], round1CommitEnd: 150n }), false, "never shared to round 1");
+  assert.equal(appealUsesBundle({ ...sub, verdict: VERDICT.PASS }, 9n, {}), true, "appeal of a full PASS");
+  assert.equal(appealUsesBundle(sub, 4n, {}), true, "round 1 itself");
+});
+
+test("R-gt-r2-03: a provider input fault is FLAKY in round 1 and the provider's appeal, FAIL in the buyer's appeal", () => {
+  const provider = "0x00000000000000000000000000000000000000a1";
+  const buyer = "0x00000000000000000000000000000000000000b1";
+  assert.equal(inputFaultVerdict({ round2: 0n, appellant: "0x0000000000000000000000000000000000000000", provider }, 4n), VERDICT.FLAKY);
+  assert.equal(inputFaultVerdict({ round2: 9n, appellant: provider, provider }, 9n), VERDICT.FLAKY);
+  assert.equal(inputFaultVerdict({ round2: 9n, appellant: buyer, provider }, 9n), VERDICT.FAIL);
+  assert.equal(inputFaultVerdict({ round2: 9n, appellant: buyer, provider }, 4n), VERDICT.FLAKY, "round 1 of an appealed sub");
+});
+
+test("R-offchain-r2-04: the verifier CLI defaults to runner-docker and refuses runner-local without --unsafe-local-runner", async () => {
+  assert.equal((await pickVerifierRunner({})).name, "runner-docker");
+  await assert.rejects(pickVerifierRunner({ runner: "local" }), /unsafe-local-runner/);
+  assert.equal((await pickVerifierRunner({ runner: "local", "unsafe-local-runner": true })).name, "runner-local");
+  await assert.rejects(pickVerifierRunner({ runner: "bogus" }), /docker or local/);
+});
+
+test("R-offchain-r2-03: a long evaluation of one round does not hold up the commit of another", async () => {
+  const abis = await loadWorkerAbis();
+  const addr = (n) => `0x${n.toString(16).padStart(40, "0")}`;
+  const network = { chainId: 31337, contracts: { escrow: addr(0xe1), panel: addr(0xe2), registry: addr(0xe3), ledger: addr(0xe4) } };
+  const account = privateKeyToAccount("0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d");
+  const NOW = 1_000_000n;
+  const BASE = (1n << 128n) - 1n;
+  const commits = new Map();
+  const panelAbi = abis.VerifierPanel;
+  const publicClient = {
+    getBlockNumber: async () => 0n,
+    getLogs: async () => [],
+    getBlock: async () => ({ number: 0n, timestamp: NOW }),
+    getChainId: async () => 31337,
+    readContract: async ({ functionName, args }) => {
+      const id = BigInt(args?.[0] ?? 0n);
+      if (functionName === "roundInfo") return [1, 0, 0n, NOW + 600n, NOW + 1200n, [account.address, addr(7), addr(8)]];
+      if (functionName === "vote") return [commits.get(id) ?? zeroHash, 0, zeroHash, false, true, 0n];
+      if (functionName === "roundJob") return id;
+      if (functionName === "roundParams") return [BASE + id, addr(9), 3, 2, 1n, 0n, 600, 600, 0n, []];
+      throw new Error(`unexpected read ${functionName}`);
+    },
+    simulateContract: async () => ({}),
+    estimateGas: async () => 100_000n,
+    waitForTransactionReceipt: async ({ hash }) => ({ status: "success", transactionHash: hash }),
+  };
+  const walletClient = {
+    account,
+    sendTransaction: async (tx) => {
+      const { functionName, args } = decodeFunctionData({ abi: panelAbi, data: tx.data });
+      if (functionName === "commitVote") commits.set(BigInt(args[0]), args[1]);
+      return `0x${"ab".repeat(32)}`;
+    },
+  };
+  let release;
+  const gate = new Promise((r) => (release = r));
+  const runner = {
+    name: "stub",
+    run: async ({ terms }) => {
+      if (terms.slow) await gate;
+      return { verdict: VERDICT.FAIL, reason: "tests_failed", runs: [], logs: "" };
+    },
+  };
+  const v = await createVerifier({
+    network, abis, publicClient, walletClient, runner, keeper: false, encSecretKey: new Uint8Array(32).fill(3),
+    store: { put: async () => "bafkreistub", get: async () => new Uint8Array() },
+    termsLoader: async (jobId) => ({ slow: BigInt(jobId) === 1n, repo: { url: "/x", commit: "a".repeat(40) } }),
+    log: () => {},
+  });
+  v.rounds.set("1", { roundId: 1n, members: [account.address], done: false });
+  v.rounds.set("2", { roundId: 2n, members: [account.address], done: false });
+  const within = (p, ms) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error("tick blocked")), ms))]);
+  for (let i = 0; i < 20 && !commits.has(2n); i++) {
+    await within(v.tick(), 3000);
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  assert.ok(commits.has(2n), "round 2 committed while round 1 is still being evaluated");
+  assert.ok(!commits.has(1n));
+  release();
+  await v.idle();
+  await within(v.tick(), 3000);
+  assert.ok(commits.has(1n), "round 1 commits once its run ends");
+});

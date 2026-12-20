@@ -39,7 +39,10 @@ export function dockerAvailable() {
 }
 
 /** The docker argv for one command (exported for tests and audits). */
-export function dockerArgv({ image, workDir, argv, runIndex, limits = {}, name, roFiles = [] }) {
+/** Where runner-docker mounts the assert/test freeze preload. */
+export const GUARD_IN_CONTAINER = "/opt/passpay/test-guard.mjs";
+
+export function dockerArgv({ image, workDir, argv, runIndex, limits = {}, name, roFiles = [], guardFile }) {
   if (!validImageRef(image)) throw new Error(`refusing image reference ${JSON.stringify(image)}`);
   const out = [
     "run", "--rm",
@@ -58,6 +61,8 @@ export function dockerArgv({ image, workDir, argv, runIndex, limits = {}, name, 
     "-v", `${workDir}:/work`,
     // Hidden test files are bind-mounted read-only over the checkout.
     ...roFiles.flatMap((f) => ["-v", `${f.host}:/work/${f.rel}:ro`]),
+    // Test commands preload the assert/test freeze (offchain-r2-01).
+    ...(guardFile ? ["-v", `${guardFile}:${GUARD_IN_CONTAINER}:ro`, "-e", `NODE_OPTIONS=--import=${GUARD_IN_CONTAINER}`] : []),
     "-w", "/work",
     image,
     ...argv,
@@ -85,6 +90,7 @@ export async function run(opts) {
     const name = `passpay-run-${randomUUID()}`;
     const args = dockerArgv({
       image, workDir: o.cwd, argv, runIndex: o.env.PASSPAY_RUN_INDEX, limits: opts.limits, name, roFiles: o.roFiles ?? [],
+      guardFile: o.guardFile,
     });
     const r = await execArgv(["docker", ...args], { ...o, env: { PATH: process.env.PATH, HOME: o.env.HOME } });
     // Killing the docker CLI does not stop the container: kill it by name.

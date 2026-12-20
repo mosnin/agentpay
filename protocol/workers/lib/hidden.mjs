@@ -19,6 +19,8 @@ import { normalizePath } from "./glob.mjs";
 
 export const HIDDEN_VERSION = "passpay-hidden/v1";
 export const MAX_HIDDEN_FILES = 256;
+/** Allowed hidden file paths: ASCII letters, digits, "_", "-", "." and "/". */
+export const HIDDEN_PATH_RE = /^[A-Za-z0-9_.\-/]+$/;
 
 /** Default argv: node's test runner in TAP mode over every .mjs/.js/.cjs test file. */
 export function defaultHiddenArgv(files) {
@@ -68,6 +70,10 @@ export function decodeBundle(bytes) {
   for (const [p, c] of entries) {
     const n = normalizePath(p);
     if (!n || n !== p || p.startsWith(".git/") || p === ".git") throw new Error(`hidden bundle path not allowed: ${p}`);
+    // Only characters every runner can carry (a docker -v spec splits on ":"
+    // and "," would split a --mount spec), so a bundle cannot fail under one
+    // runner and pass under another (offchain-r2-05).
+    if (!HIDDEN_PATH_RE.test(p)) throw new Error(`hidden bundle path not allowed: ${JSON.stringify(p)}`);
     if (typeof c !== "string") throw new Error(`hidden bundle file ${p} is not text`);
   }
   return b;

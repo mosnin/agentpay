@@ -30,7 +30,10 @@ test("a valid fixture passes ajv and the semantic checks", () => {
   const r = validateTerms(validTerms(), { now: NOW });
   assert.deepEqual(r, { valid: true, errors: [] });
   const withHidden = validTerms({ hiddenTests: { hash: `0x${"11".repeat(32)}` }, testsBond: "5", image: { digest: `ghcr.io/x/runner@sha256:${"ab".repeat(32)}` } });
-  assert.equal(validateTerms(withHidden).valid, true);
+  // Hidden tests double the run budget, so the commit window must cover (1 + 3) x 120 x 2 + 120 slack.
+  assert.equal(validateTerms(withHidden).valid, false);
+  withHidden.windows = { ...withHidden.windows, commit: 1080 };
+  assert.deepEqual(validateTerms(withHidden), { valid: true, errors: [] });
 });
 
 test("missing requiredTests fails", () => {

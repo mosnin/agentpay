@@ -73,6 +73,10 @@ export function validateTerms(t, opts = {}) {
     const [lo, hi] = BOUNDS[k];
     if (t.windows[k] < lo || t.windows[k] > hi) errors.push(`/windows/${k} must be in [${lo}, ${hi}]`);
   }
+  // Every run must fit in the commit window, or honest members miss their
+  // commit and lose their locks (offchain-r2-03).
+  if (runBudgetSec(t) + RUN_SLACK_SEC > t.windows.commit)
+    errors.push(`/timeoutSec x (setup + runs)${hidden ? " x 2" : ""} = ${runBudgetSec(t)}s plus ${RUN_SLACK_SEC}s must fit in /windows/commit`);
   if (opts.now !== undefined) {
     const now = Number(opts.now);
     if (t.deadline > now + BOUNDS.maxDeadlineAhead) errors.push("/deadline must be <= now + 60 days");
@@ -81,6 +85,19 @@ export function validateTerms(t, opts = {}) {
   }
   return { valid: errors.length === 0, errors };
 }
+
+/**
+ * Worst-case seconds a verifier spends running the bounty's commands:
+ * (setup steps + runs) x timeoutSec, twice when hidden tests are committed
+ * (the hidden tree repeats setup and runs).
+ */
+export function runBudgetSec(t) {
+  const hidden = t.hiddenTests && BigInt(t.hiddenTests.hash) !== 0n;
+  return ((t.setup?.length ?? 0) + Number(t.runs ?? 3)) * Number(t.timeoutSec) * (hidden ? 2 : 1);
+}
+
+/** Seconds of the commit window kept free for cloning, applying and committing. */
+export const RUN_SLACK_SEC = 120;
 
 /** validateTerms that throws a TermsError listing every problem. */
 export function assertValidTerms(t, opts) {

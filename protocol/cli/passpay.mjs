@@ -203,7 +203,7 @@ async function cmdPost(flags, out) {
     setup: (flags.setup ?? []).map((s) => splitArgv(s)),
     test: { argv: splitArgv(flags.test), requiredTests: list(flags.required) },
     protectedGlobs: list(flags.protected),
-    timeoutSec: int(flags.timeout, 300, "timeout"),
+    timeoutSec: int(flags.timeout, 60, "timeout"), // must fit the commit window (offchain-r2-03)
     runs: 3,
     maxPatchBytes: int(flags["max-patch-bytes"], 65536, "max-patch-bytes"),
     ...(hidden ? { hiddenTests: { hash: hidden.hash } } : {}),

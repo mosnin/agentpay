@@ -29,6 +29,7 @@ import { bytesToHex, getAddress, hexToBytes } from "viem";
 import { checkTermsMatchJob, parseTermsBytes, validateTerms } from "../sdk/terms.mjs";
 import { ciphertextHash, encryptPatch, keyCommit, newKey, sealTo } from "../sdk/seal.mjs";
 import { VERDICT } from "../sdk/verdict.mjs";
+import { claimWindow } from "../sdk/contracts.mjs";
 import { Journal } from "./lib/journal.mjs";
 import { LogFollower, loop } from "./lib/wake.mjs";
 import { createSender } from "./lib/tx.mjs";
@@ -237,7 +238,10 @@ export async function createProvider(o) {
     else if (st === SUB.Passed) {
       const final = await read(c.escrow, "isFinalPass", [subId]);
       const { now } = await chainNow(publicClient);
-      if (final && now <= BigInt(s.claimDeadline)) {
+      // The escrow's window: head of the queue and max(claimDeadline,
+      // scanAt + claim window) (dapp-decentral-r2-01).
+      const win = final ? await claimWindow(publicClient, c.escrow, subId) : null;
+      if (final && win.isHead && now <= win.claimBy) {
         const K = await keyFor(subId);
         if (!K) return log(`sub ${subId}: final pass but no journaled key`);
         const r = await sender.trySend({ ...c.escrow, functionName: "claim", args: [BigInt(subId), bytesToHex(K)] });

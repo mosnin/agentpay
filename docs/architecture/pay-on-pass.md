@@ -62,7 +62,7 @@ stateDiagram-v2
   Appealed --> Passed: tallyAppeal, final pass
   Appealed --> FailedFinal: tallyAppeal, final fail
   Passed --> Claimed: claim within the claim window, earlier submissions terminal
-  Passed --> Lapsed: reopenUnclaimed after claimDeadline (claim bond to refundTo)
+  Passed --> Lapsed: reopenUnclaimed at the head of the queue after max(claimDeadline, scanAt + claim) (claim bond to refundTo)
   Failed --> FailedFinal: finalizeFail after the appeal end
   Claimed --> [*]
   Lapsed --> [*]
@@ -70,7 +70,7 @@ stateDiagram-v2
   Inconclusive --> [*]
 ```
 
-Every non-terminal state has a permissionless, deadline driven exit: `draw`, `reanchor`, `abandon`, `tallyBaseline`, `tally`, `tallyAppeal`, `finalizeFail`, `reopenUnclaimed`, `finalizeCancel`, `refundExpired` and `forfeitTestsBond` can be called by anyone once due. The dApp lists every one of them for every visitor on the job page, with the reason and countdown when it is not yet due.
+Every non-terminal state has a permissionless, deadline driven exit: `draw`, `reanchor`, `abandon`, `tallyBaseline`, `tally`, `tallyAppeal`, `finalizeFail`, `reopenUnclaimed`, `finalizeCancel`, `refundExpired` and `forfeitTestsBond` can be called by anyone once due. `advanceScan(jobId, steps)` lets anyone move the claim-priority pointer forward in bounded, resumable steps, so the scan in `claim` never has to cover a long history in one transaction. The dApp lists every one of them for every visitor on the job page, with the reason and countdown when it is not yet due.
 
 ## Parameters
 
@@ -79,7 +79,7 @@ Per deployment (constructor arguments, immutable) and per job (bounded onchain).
 | Parameter | Value | Bound or note |
 | --- | --- | --- |
 | Committee | n = 3, k = 2 | k identical revealed verdicts decide |
-| Appeal committee | n = 5, k = 4 | disjoint from round 1 members and the parties |
+| Appeal committee | n = 5, k = 3 | simple majority; disjoint from round 1 members and the parties |
 | DRAW_DELAY | 2 blocks | the draw seed is a future blockhash; the candidate list is snapshotted when the round opens |
 | Draw timeout | 1 day | an undrawn round can be abandoned (NO_POOL) |
 | minPool | 5 distinct eligible operators | fewer means NO_POOL and full fee refunds |
@@ -90,9 +90,9 @@ Per deployment (constructor arguments, immutable) and per job (bounded onchain).
 | maxLiveSubs | 8 | live submissions per job, at most one per provider address |
 | maxVerifiers | 128 | bounds the draw loop; when full, a higher stake evicts the lowest listed verifier |
 | CANCEL_COOLDOWN | 48 hours | submissions are honored during the cooldown |
-| HIDDEN_REVEAL_WINDOW | 3 days | after completion, else the tests bond is forfeited |
-| UNBOND_DELAY | 7 days | only free stake can unbond |
-| Commit and reveal windows | each 600 s to 3 days | per job |
+| HIDDEN_REVEAL_WINDOW | 3 days | after completion, or after expiry or cancellation of a job where a submission failed, else the tests bond is forfeited |
+| UNBOND_DELAY | 7 days | only free stake can unbond; unbonding stake stays lockable by a draw until it is withdrawn |
+| Commit and reveal windows | each 600 s to 3 days | per job; terms are valid only if (setup steps + 3 runs) x timeoutSec, doubled with hidden tests, plus 120 s fits in the commit window |
 | Challenge window (also the Fail appeal window) | 1 hour to 7 days | per job |
 | Claim window | 1 hour to 7 days | per job; restarts when the submission becomes the head of the claim queue |
 | Deadline | at most now + 60 days, at least now + commit + reveal + 1 hour | per job |
@@ -108,13 +108,13 @@ Baseline. Before submissions open, a drawn committee runs the required tests at 
 
 Fair exchange. The provider encrypts the diff under a fresh 32 byte key K, pins the ciphertext and submits `sha256(ciphertext)`, `keccak256(K)` and the CID. After the draw it seals K to each member. `claim` pays and publishes K in one transaction, so the buyer never sees the patch before payment and the provider cannot be paid without revealing it. A provider that passes and withholds K loses its claim bond to the buyer and the job reopens. Patches become public at claim, so v1 targets open source repositories.
 
-Hidden tests (optional). The buyer commits `keccak256(abi.encode(salt, sha256(bundle)))` and posts a tests bond. After each draw the controller seals the bundle key to the members (the dApp seals a JCS envelope with the salt, the bundle sha256, the key and the CID of the encrypted bundle). A missing or mismatched bundle makes verifiers vote PASS_PUBLIC_ONLY and the tests bond goes to the provider. After completion the buyer reveals the bundle within 3 days or forfeits the tests bond. Every drawn committee sees the bundle, so leakage grows with the number of submissions; this is a stated v1 limit.
+Hidden tests (optional). The buyer commits `keccak256(abi.encode(salt, sha256(bundle)))` and posts a tests bond. After each draw the controller seals the bundle key to the members (the dApp seals a JCS envelope with the salt, the bundle sha256, the key and the CID of the encrypted bundle). A missing or mismatched bundle makes verifiers vote PASS_PUBLIC_ONLY and the tests bond goes to the provider. After completion the buyer reveals the bundle within 3 days or forfeits the tests bond. The same applies when a job with hidden tests expires or is cancelled after any submission ended FailedFinal: the reward is refunded at once, but the tests bond waits for the reveal and is otherwise forfeited to the provider of the latest failed submission, so a buyer cannot fail every submission with an impossible hidden suite and recover the bond unaudited. Hidden tests run in the same process as the patched code; the runners preload a guard that freezes node:assert and node:test, but a hostile patch can still forge test output. This is a stated v1 limit. Every drawn committee sees the bundle, so leakage grows with the number of submissions; this is a stated v1 limit.
 
-Committee selection. When a round opens (or is reanchored) the panel takes a snapshot of the verifier list with each verifier's free stake and operator, stores its hash and emits it in a DrawSnapshot event. The seed is the blockhash of a block DRAW_DELAY blocks later, and the draw runs in a separate transaction that passes the snapshot back; the panel checks it against the stored hash. Weights and operators come only from the snapshot, so nothing done after the round opened can steer the draw. Sampling is without replacement and weighted by free stake, so splitting one bankroll over many addresses does not raise the draw probability. A committee holds at most one member per operator; addresses linked to the same Relay owner are one operator. The payer, controller, refundTo and the provider are excluded both by operator and by address, and an appeal also excludes the round 1 members by address and by the operators recorded at their draw. A round 1 submission round draws only when enough operators remain for a disjoint appeal.
+Committee selection. When a round opens (or is reanchored) the panel takes a snapshot of the verifier list with each verifier's free stake and operator, stores its hash and emits it in a DrawSnapshot event. The seed is the blockhash of a block DRAW_DELAY blocks later, and the draw runs in a separate transaction that passes the snapshot back; the panel checks it against the stored hash. Weights and operators come only from the snapshot, so nothing done after the round opened can steer the draw. Sampling is without replacement and weighted by free stake, so splitting one bankroll over many addresses does not raise the draw probability. A committee holds at most one member per operator; addresses linked to the same Relay owner are one operator. The payer, controller, refundTo and the provider are excluded both by operator and by address, and an appeal also excludes the round 1 members by address and by the operators recorded at their draw. A round 1 submission round draws only when enough operators remain for a disjoint appeal. A drawn member's seat lock can also take stake the member moved into unbonding after the snapshot, so unbonding before the draw does not shrink the lock.
 
 Voting. Commit and reveal both happen onchain. The commit binds the round id, the member address, the verdict, the result hash and a salt. Agreement is required on the verdict value only (PASS, FAIL, PASS_PUBLIC_ONLY or FLAKY), since logs differ.
 
-Slashing covers only objective faults. A member who does not reveal loses its full lock to a burn sink (0x...dEaD), never to a party, so a party gains nothing by making verifiers abstain. A verifier that cannot fetch or match the terms by the commit margin votes FLAKY rather than abstaining. A round 1 majority that a disjoint 4 of 5 appeal overturns with a definite opposite verdict pays the appellant restitution capped at the appeal fees (5 seat fees), split over the majority members; the rest of each lock is released. Overturning a round is therefore never a profit for the appellant, which removes the incentive to withhold the key or the hidden tests in round 1 and win them back on appeal. In an appeal of a PASS_PUBLIC_ONLY verdict verifiers ignore hidden tests shared only for the appeal. The honest minority is never slashed, and FLAKY and NO_QUORUM never slash anyone who revealed.
+Slashing covers only objective faults. A member who does not reveal loses its full lock to a burn sink (0x...dEaD), never to a party, so a party gains nothing by making verifiers abstain. A verifier that cannot fetch or match the terms by the commit margin votes FLAKY rather than abstaining. A round 1 majority that a disjoint appeal overturns (3 of 5 identical reveals with a definite opposite verdict) pays the appellant restitution equal to the appeal fees it actually lost (the seat fees credited to the appeal majority), split over the majority members, so an overturn is never a profit for the appellant. When neither verdict is PASS_PUBLIC_ONLY (a PASS overturned to FAIL, or a FAIL to PASS) both rounds judged the same inputs, so the rest of each wrong lock is burned to the sink as well: the colluding or lazy majority loses its whole lock, at least the reward split over k. Overturns that involve PASS_PUBLIC_ONLY only pay restitution, because whether the hidden bundle reached round 1 cannot be proven onchain. Verifiers make a FAIL mean "had the patch and it failed": a missing or wrong key, or a patch that cannot be fetched, is a FLAKY vote in round 1 and in the provider's own appeal (FAIL only in the buyer's appeal, where the provider is the defendant). In an appeal of a PASS_PUBLIC_ONLY verdict verifiers use the hidden tests only if the buyer shared them to round 1 before round 1's commit end. The honest minority is never slashed, and FLAKY and NO_QUORUM never slash anyone who revealed.
 
 Appeal. Exactly one bonded appeal round, final. A NO_QUORUM, FLAKY or NO_POOL appeal keeps the status quo and returns the bond. There is no admin, arbiter or jury key.
 
@@ -124,15 +124,15 @@ Appeal. Exactly one bonded appeal round, final. A NO_QUORUM, FLAKY or NO_POOL ap
 | --- | --- | --- |
 | Submission spam | 3 seat fees plus a claim bond per attempt; at most 8 live submissions and one live submission per provider address; a later passing submission gets a full claim window once it reaches the head | several funded provider addresses can still hold the 8 slots |
 | Buyer posts a test that already passes, or a flaky one | the baseline returns BadJob; the buyer loses the baseline fees; BAD_JOB is recorded | none |
-| Buyer posts an impossible test | providers can run the public tests first; they only lose fees they chose to pay | wasted provider compute |
+| Buyer posts an impossible test | providers can run the public tests first; they only lose fees they chose to pay; an impossible hidden suite must be revealed after expiry or cancel, or the tests bond is forfeited | wasted provider compute |
 | Buyer withholds the hidden tests | PASS_PUBLIC_ONLY; the tests bond goes to the provider | none |
 | Buyer appeals every pass | the appeal bond goes to the provider when the pass is upheld; the buyer pays the appeal fees | bounded delay |
 | Buyer cancels to dodge payment | 48 hour cooldown, and no cancel while any submission is live or passed | none |
 | Provider passes and withholds the key | the claim bond goes to the buyer and the job reopens | the buyer's delay |
 | Provider copies another patch | patches stay encrypted until claim; K is public only after Completed | none |
-| Colluding majority false PASSes a bad patch | the buyer appeals; an overturn pays the buyer back the appeal fees from the colluders' locks and records VREP_OVERTURNED against them | the slash no longer covers the reward; a cartel that holds most of the stake weighted pool and can also win the 4 of 5 appeal |
-| Colluding majority false FAILs and leaks the patch | the provider appeals; an overturn pays the provider back the appeal fees; claim priority protects the earlier submission | the colluders saw the patch early |
-| Party withholds its own round 1 input, then appeals to slash honest verifiers | restitution is capped at the appeal fees, so the attack costs the appeal bond risk and gains nothing | none |
+| Colluding majority false PASSes a bad patch | the buyer appeals; an overturn pays the buyer back the appeal fees and burns the rest of the colluders' locks (PASS to FAIL), recording VREP_OVERTURNED | a false PASS_PUBLIC_ONLY overturn only pays restitution; a cartel that holds most of the stake weighted pool and can also win 3 of the 5 appeal seats |
+| Colluding majority false FAILs and leaks the patch | the provider appeals; a 3 of 5 overturn pays the provider back the appeal fees and burns the rest of the colluders' locks; claim priority protects the earlier submission | the colluders saw the patch early; 3 of the 5 appeal seats can still keep a false FAIL |
+| Party withholds its own round 1 input, then appeals to slash honest verifiers | a withheld key makes round 1 FLAKY, not FAIL; a withheld bundle is ignored in the appeal; restitution never exceeds the appeal fees lost | a buyer that seals garbage bundle envelopes in round 1 can still get a PASS_PUBLIC_ONLY overturned at the cost of restitution to honest members |
 | Buyer posts unusable terms so verifiers abstain | verifiers vote FLAKY at the margin; non-reveal slashes go to a burn sink | the buyer loses its baseline fees |
 | Lazy baseline voter always votes FAIL | none onchain; baselines cannot be appealed | known issue, a v2 item |
 | Sybil split stake | stake weighting makes splitting neutral; linked identities are one operator | unlinked addresses can hold several seats in proportion to stake |
@@ -140,9 +140,11 @@ Appeal. Exactly one bonded appeal round, final. A NO_QUORUM, FLAKY or NO_POOL ap
 | Reentrancy, reverting or blocklisted recipients | nonReentrant, checks then effects then interactions, pull payments, withdraw to any address | none known; tested |
 | Fee on transfer or rebasing tokens | one asset per deployment and an exact balance delta check | none known; tested |
 | Relay route reverts | try and catch restores the owed balance and emits RouteFailed | none known; tested |
-| Unbounded loops | at most 128 listed verifiers; maxLiveSubs caps the claim scan | none known |
+| Unbounded loops | at most 128 listed verifiers; the claim scan saves its progress and advanceScan walks it in bounded steps | none known |
 | Verifier list squatting | a full list evicts the lowest stake for a higher one, and never reverts addStake | eviction costs stake, not time |
-| Malicious terms attack the verifier host | strict image reference pattern; hidden tests written without following symlinks, read only, checked for tampering, in a fresh tree; providers do not pre-run on runner-local by default | runner-local is not a sandbox; production needs runner-docker |
+| Malicious terms attack the verifier host | strict image reference pattern; hidden tests written without following symlinks before any patched code runs in their tree, read only, checked for tampering, in a fresh tree; hidden paths limited to a safe character set; providers and verifiers refuse runner-local unless explicitly opted in | runner-local is not a sandbox; production needs runner-docker |
+| Unbonding to dodge a seat lock | unbonding stake stays lockable until withdrawn, so a member that unbonds after seeing the committee still has its full lock taken | a member whose stake other rounds locked first still gets a smaller lock |
+| Slow or hanging code makes members miss the commit | terms must fit the run budget in the commit window; the runner stops at a deadline before commit end and votes; evaluations run in the background | a provider that seals its key late gets FLAKY (FAIL in a buyer appeal) |
 
 Payment safety invariant, asserted after every contract test: the escrow balance equals owed balances plus open rewards plus held tests bonds plus unsettled seat fees plus held claim and appeal bonds; the registry balance equals stake plus unbonding plus owed slash proceeds; both reach zero after every party withdraws and unbonds.
 

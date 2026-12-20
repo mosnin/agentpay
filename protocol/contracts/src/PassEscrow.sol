@@ -22,7 +22,7 @@ contract PassEscrow {
     uint8 public constant COMMITTEE_N = 3;
     uint8 public constant COMMITTEE_K = 2;
     uint8 public constant APPEAL_N = 5;
-    uint8 public constant APPEAL_K = 4;
+    uint8 public constant APPEAL_K = 3; // simple majority (README Review fixes round 2)
 
     // Credited(reason) codes.
     bytes32 internal constant R_REWARD = "REWARD";
@@ -73,6 +73,7 @@ contract PassEscrow {
         bool testsSettled; // testsBond already paid out (or zero)
         uint32 scan; // claim-priority pointer: subs[0..scan) are terminal
         uint64 scanAt; // latest time a sub in subs[0..scan) became terminal
+        uint256 lastFail; // latest FailedFinal sub of a job with hidden tests (0 = none)
     }
 
     struct Sub {
@@ -339,7 +340,8 @@ contract PassEscrow {
     {
         Job storage j = jobs[jobId];
         if (msg.sender != j.controller) revert NotController();
-        if (j.status != PassTypes.JobStatus.Completed || j.hiddenTestsHash == bytes32(0)) revert BadStatus();
+        // Completed, Cancelled or Expired (completedAt is when it ended).
+        if (j.status < PassTypes.JobStatus.Completed || j.hiddenTestsHash == bytes32(0)) revert BadStatus();
         if (block.timestamp > uint256(j.completedAt) + HIDDEN_REVEAL_WINDOW) revert TooLate();
         if (keccak256(abi.encode(salt, bundleSha256)) != j.hiddenTestsHash) revert BadHidden();
         if (!j.testsSettled) {
@@ -351,10 +353,13 @@ contract PassEscrow {
 
     function forfeitTestsBond(uint256 jobId) external nonReentrant {
         Job storage j = jobs[jobId];
-        if (j.status != PassTypes.JobStatus.Completed || j.testsSettled) revert BadStatus();
+        if (j.status < PassTypes.JobStatus.Completed || j.testsSettled) revert BadStatus();
         if (block.timestamp <= uint256(j.completedAt) + HIDDEN_REVEAL_WINDOW) revert TooEarly();
         j.testsSettled = true;
-        _credit(subs[j.winner].provider, j.testsBond, R_TESTS_BOND);
+        // Completed: the winner. Cancelled or Expired with a failed
+        // submission: the provider of the latest FailedFinal submission.
+        uint256 to = j.status == PassTypes.JobStatus.Completed ? j.winner : j.lastFail;
+        _credit(subs[to].provider, j.testsBond, R_TESTS_BOND);
         ledger.recordBuyer(j.buyerOp, jobId, PassTypes.REP_TESTS_UNREVEALED, j.testsBond);
         emit TestsBondForfeited(jobId);
     }
@@ -512,10 +517,15 @@ contract PassEscrow {
         bool definite = outcome == PassTypes.OUT_FAIL || _passClass(outcome);
         bool overturned = definite && _passClass(outcome) != r1Pass;
         if (overturned) {
-            // Restitution is capped at the appellant's appeal fees: either
-            // party controls an input (K, the hidden bundle) that decides a
-            // verdict, so an overturn must never pay more than it cost.
-            panel.slashMajority(s.round1, appellant, uint256(j.verifierFee) * APPEAL_N);
+            // Restitution is the appeal fees the appellant actually lost
+            // (paid), so an overturn never pays more than it cost. The rest
+            // of each wrong lock is burned only when neither verdict is
+            // PASS_PUBLIC_ONLY: then both rounds judged the same inputs and
+            // the appellant cannot have caused the overturn by withholding
+            // an input (README Review fixes round 2).
+            panel.slashMajority(
+                s.round1, appellant, paid, s.verdict != PassTypes.OUT_PASS_PUBLIC_ONLY && outcome != PassTypes.OUT_PASS_PUBLIC_ONLY
+            );
             _credit(appellant, j.appealBond, R_APPEAL_BOND);
             s.verdict = outcome;
         } else if (definite) {
@@ -618,6 +628,13 @@ contract PassEscrow {
         emit Lapsed(subId);
     }
 
+    /// Permissionless and resumable: move the claim-priority pointer past at
+    /// most `steps` terminal submissions, so the scan in claim and
+    /// reopenUnclaimed never has to cover more than one call's worth of gas.
+    function advanceScan(uint256 jobId, uint256 steps) external nonReentrant {
+        _walk(jobs[jobId], steps);
+    }
+
     function finalizeFail(uint256 subId) external nonReentrant {
         Sub storage s = subs[subId];
         if (s.status != PassTypes.SubStatus.Failed) revert BadStatus();
@@ -710,6 +727,7 @@ contract PassEscrow {
         s.status = PassTypes.SubStatus.FailedFinal;
         _terminate(j, s);
         _credit(s.provider, j.claimBond, R_CLAIM_BOND);
+        if (j.hiddenTestsHash != bytes32(0)) j.lastFail = subId;
         ledger.recordProvider(s.provider, s.jobId, subId, j.buyerOp, PassTypes.REP_FAILED, j.reward, s.feesPaid);
         emit FailFinal(subId);
     }
@@ -720,20 +738,26 @@ contract PassEscrow {
         liveSubOf[s.jobId][s.provider] = false;
     }
 
-    /// The first non-terminal submission of the job. Advances the scan
-    /// pointer and folds the terminal times it passes into scanAt.
+    /// The first non-terminal submission of the job (callers pass a live
+    /// submission, so one exists).
     function _head(Job storage j) internal returns (uint256) {
-        uint256 i = j.scan;
+        return j.subs[_walk(j, type(uint256).max)];
+    }
+
+    /// Advance the scan pointer past at most `steps` terminal submissions,
+    /// folding their terminal times into scanAt, and save the progress.
+    function _walk(Job storage j, uint256 steps) internal returns (uint256 i) {
+        i = j.scan;
+        uint256 end = j.subs.length;
         uint64 at = j.scanAt;
-        while (true) {
+        for (; steps != 0 && i < end; --steps) {
             Sub storage x = subs[j.subs[i]];
             if (!_isTerminal(x.status)) break;
             if (x.doneAt > at) at = x.doneAt;
-            i++;
+            ++i;
         }
         j.scan = uint32(i);
         j.scanAt = at;
-        return j.subs[i];
     }
 
     /// End of the claim window of the head submission `s`.
@@ -747,9 +771,18 @@ contract PassEscrow {
         return bytes32(uint256(uint160(a)));
     }
 
+    /// Refund the reward. The testsBond is refunded too, unless a submission
+    /// of this job failed while hidden tests were committed: then the buyer
+    /// must reveal the hidden tests within HIDDEN_REVEAL_WINDOW of now to get
+    /// it back (revealHiddenTests), else it is forfeited (forfeitTestsBond).
     function _refundJob(Job storage j) internal {
-        uint256 amt = uint256(j.reward) + j.testsBond;
-        j.testsSettled = true;
+        uint256 amt = j.reward;
+        if (j.lastFail == 0) {
+            amt += j.testsBond;
+            j.testsSettled = true;
+        } else {
+            j.completedAt = uint64(block.timestamp);
+        }
         _credit(j.refundTo, amt, R_REFUND);
     }
 

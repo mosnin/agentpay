@@ -253,3 +253,49 @@ test("live: the fold equals the escrow views and the action table matches simula
   });
   assert.ok(checked >= 20, `checked ${checked} offered actions against the contracts`);
 });
+
+test("R-dapp-r2-01: a later passed submission blocked by an earlier one keeps a full claim window from the moment it reaches the head", () => {
+  // Regression for dapp-decentral-r2-01: the action table used the stale
+  // claimDeadline instead of the escrow's max(claimDeadline, scanAt + claim)
+  // and offered reopenUnclaimed for a submission that is not the head.
+  const W = { commit: 600, reveal: 600, challenge: 3600, claim: 3600 };
+  const B = "0x00000000000000000000000000000000000000b1";
+  const P1 = "0x00000000000000000000000000000000000000a1";
+  const P2 = "0x00000000000000000000000000000000000000a2";
+  let block = 10n;
+  const ev = (eventName, args, timestamp) => ({ eventName, args, timestamp, blockNumber: block++, logIndex: 0 });
+  const T0 = 1_000_000;
+  const events = [
+    ev("JobPosted", { jobId: 1n, payer: B, controller: B, refundTo: B, termsHash: `0x${"11".repeat(32)}`, termsCID: "x", reward: 10n, verifierFee: 1n,
+      claimBond: 2n, appealBond: 3n, testsBond: 0n, hiddenTestsHash: `0x${"00".repeat(32)}`, deadline: BigInt(T0 + 30 * 86400), windows: W }, T0),
+    ev("RoundOpened", { roundId: 1n, subRef: (1n << 128n) - 1n + 1n, n: 3, k: 2, anchorBlock: 12n }, T0),
+    ev("BaselineTallied", { jobId: 1n, outcome: OUTCOME.FAIL }, T0 + 100),
+    ev("Submitted", { subId: 1n, jobId: 1n, provider: P1, ciphertextHash: `0x${"22".repeat(32)}`, keyCommit: `0x${"33".repeat(32)}`, patchCID: "p1", roundId: 2n }, T0 + 200),
+    ev("Submitted", { subId: 2n, jobId: 1n, provider: P2, ciphertextHash: `0x${"44".repeat(32)}`, keyCommit: `0x${"55".repeat(32)}`, patchCID: "p2", roundId: 3n }, T0 + 210),
+    ev("Tallied", { subId: 1n, outcome: OUTCOME.FAIL }, T0 + 2000),
+    ev("Tallied", { subId: 2n, outcome: OUTCOME.PASS }, T0 + 2000),
+    ev("Appealed", { subId: 1n, appellant: P1, roundId: 4n }, T0 + 5000),
+  ];
+  const claimDeadline = T0 + 2000 + W.challenge + W.claim;
+  // s2's own claimDeadline passes while s1 is still under appeal.
+  let state = foldEvents(events);
+  let now = claimDeadline + 100;
+  let acts = byKey(jobActions(state, "1", { account: P2, now, blockNumber: Number(block) }));
+  assert.equal(acts["claim:2"].enabled, false);
+  assert.match(acts["claim:2"].reason, /earlier submission/);
+  assert.equal(acts["reopenUnclaimed:2"].enabled, false, "a submission that is not the head cannot be lapsed");
+  // s1 becomes FailedFinal at T: s2 is the head with a window until T + claim.
+  const T = claimDeadline + 500;
+  events.push(ev("FailFinal", { subId: 1n }, T), ev("AppealTallied", { subId: 1n, outcome: OUTCOME.FAIL, overturned: false }, T));
+  state = foldEvents(events);
+  now = T + W.claim - 10;
+  acts = byKey(jobActions(state, "1", { account: P2, now, blockNumber: Number(block) }));
+  assert.equal(acts["claim:2"].enabled, true, acts["claim:2"].reason);
+  assert.equal(acts["claim:2"].closesAt, T + W.claim);
+  assert.equal(acts["reopenUnclaimed:2"].enabled, false);
+  assert.equal(acts["reopenUnclaimed:2"].opensAt, T + W.claim + 1);
+  now = T + W.claim + 1;
+  acts = byKey(jobActions(state, "1", { account: P2, now, blockNumber: Number(block) }));
+  assert.equal(acts["claim:2"].enabled, false);
+  assert.equal(acts["reopenUnclaimed:2"].enabled, true);
+});

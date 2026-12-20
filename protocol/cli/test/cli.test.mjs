@@ -204,12 +204,26 @@ test("worker CLIs run against local anvil with --key-env only", async () => {
   assert.match(k.all, /UNAUDITED/);
   assert.ok(!k.all.includes(keeperKey.slice(2)));
 
+  // The verifier refuses the in-process runner unless the operator opts in, and never falls back to it.
+  const refused = await new Promise((resolve) => {
+    const q = spawn(process.execPath, [path.join(workers, "verifier.mjs"), "--network", networkFile, "--key-env", "VERIFIER_KEY", "--runner", "local"], {
+      env: { PATH: process.env.PATH, HOME: tmp, VERIFIER_KEY: "0x" + "11".repeat(32) },
+    });
+    let out = "";
+    q.stdout.on("data", (d) => (out += d));
+    q.stderr.on("data", (d) => (out += d));
+    q.on("close", (code) => resolve({ code, out }));
+  });
+  assert.notEqual(refused.code, 0, refused.out);
+  assert.match(refused.out, /--unsafe-local-runner/);
+
   const vAcct = mnemonicToAccount("test test test test test test test test test test test junk", { addressIndex: 13 });
   const vKey = bytesToHex(vAcct.getHdKey().privateKey);
   const p = spawn(
     process.execPath,
     [path.join(workers, "verifier.mjs"), "--network", networkFile, "--key-env", "VERIFIER_KEY", "--store", path.join(tmp, "store"),
-      "--journal", path.join(tmp, "vjournal"), "--register-stake", String(10n ** 18n), "--interval-ms", "200"],
+      "--journal", path.join(tmp, "vjournal"), "--register-stake", String(10n ** 18n), "--interval-ms", "200",
+      "--runner", "local", "--unsafe-local-runner"],
     { env: { PATH: process.env.PATH, HOME: tmp, VERIFIER_KEY: vKey } },
   );
   let all = "";

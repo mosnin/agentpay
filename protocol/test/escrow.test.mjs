@@ -209,7 +209,8 @@ async function liabilities(ctx) {
       held += j.reward + j.testsBond;
       seatFees += 3n * j.verifierFee;
     } else if (j.status === JOB.Open) held += j.reward + j.testsBond;
-    else if (j.status === JOB.Completed && !j.testsSettled) held += j.testsBond;
+    // Completed, Cancelled or Expired with the hidden-test reveal pending.
+    else if ([JOB.Completed, JOB.Cancelled, JOB.Expired].includes(j.status) && !j.testsSettled) held += j.testsBond;
   }
   for (let i = 1n; i <= subCount; i++) {
     const s = await sub(ctx, i);
@@ -469,7 +470,7 @@ test("E6 baseline PASS gives BadJob with reward and testsBond refunded; submit o
 
 test("E7 controller appeal against PASS: uphold, overturn and NO_QUORUM", async () => {
   const ctx = await fresh();
-  const R2 = [acct.v1, acct.v2, acct.v3, acct.stranger]; // 4-of-5 majority seats
+  const R2 = [acct.v1, acct.v2, acct.v3, acct.stranger]; // 4 of 5 seats agree (quorum is 3 of 5)
   const odd = [acct.alt];
 
   // (a) Uphold: appeal bond to the provider; R2 majority paid, the other seat back to the appellant.
@@ -485,8 +486,8 @@ test("E7 controller appeal against PASS: uphold, overturn and NO_QUORUM", async 
   const r2 = ap.args.roundId;
   const m2 = await mround(ctx, r2);
   assert.equal(m2[1], 5);
-  assert.equal(m2[2], 4);
-  assert.equal(m2[3], R / 4n, "appeal lockPerSeat = max(minLock, ceil(reward/4))");
+  assert.equal(m2[2], 3, "appeal quorum 3 of 5 (review fixes round 2)");
+  assert.equal(m2[3], (R + 2n) / 3n, "appeal lockPerSeat = max(minLock, ceil(reward/3))");
   assert.equal(m2[4], acct.controller, "appeal round payer is the appellant");
   assert.equal(m2[5], s.roundId, "appeal excludes round 1 members");
   assert.equal((await sub(ctx, s.subId)).status, SUB.Appealed);
@@ -525,9 +526,10 @@ test("E7 controller appeal against PASS: uphold, overturn and NO_QUORUM", async 
   const m1 = await mround(ctx, s2.roundId);
   assert.equal(m1[15], acct.controller, "slashMajority to = appellant");
   assert.equal(m1[16], 1);
-  // Regression (escrow-funds-r1-1, game-theory-r1-01/02): restitution is
-  // capped at the appellant's appeal fees.
-  assert.equal(m1[18], 5n * F, "slash capped at APPEAL_N * verifierFee");
+  // Regression (escrow-funds-r1-1, game-theory-r1-01/02, escrow-funds-r2-2):
+  // restitution is capped at the appeal fees the appellant actually lost
+  // (4 paid seats; the fifth seat was refunded).
+  assert.equal(m1[18], 4n * F, "slash capped at the appeal fees paid to the R2 majority");
   assert.equal((await mround(ctx, r22))[17], 0, "appeal rounds reserve nothing");
   sv = await sub(ctx, s2.subId);
   assert.equal(sv.status, SUB.FailedFinal);
@@ -581,7 +583,7 @@ test("E8 provider appeal against FAIL that overturns: Passed final, then claim",
   await E(ctx, acct.stranger, "tallyAppeal", [s.subId]);
   const m1 = await mround(ctx, s.roundId);
   assert.equal(m1[15], acct.provA, "R1 FAIL majority slashed to the provider");
-  assert.equal(m1[18], 5n * F, "restitution capped at the provider's appeal fees");
+  assert.equal(m1[18], 4n * F, "restitution capped at the provider's appeal fees actually paid");
   const sv = await sub(ctx, s.subId);
   assert.equal(sv.status, SUB.Passed);
   assert.equal(sv.verdict, OUT.PASS);
@@ -1014,4 +1016,182 @@ test("deploy.mjs escrow config check accepts this wiring and flags a mismatch", 
   assert.match(bad.join("\n"), /minLock/);
   for (const [getter, want] of [["registry", ctx.registry], ["panel", ctx.panel], ["ledger", ctx.ledger]])
     assert.equal(await r(ctx.escrow, A.escrow, getter), want, `escrow.${getter}()`);
+});
+
+// ======================================================= review fixes round 2
+
+test("R-escrow-scan: advanceScan saves partial progress so claim never has to walk every earlier terminal submission", async () => {
+  // Regression for escrow-funds-r2-1: the claim-priority walk in claim was
+  // unbounded and only saved at the end of a successful claim.
+  const ctx = await fresh();
+  const { jobId } = await openJob(ctx, { refundTo: acct.refundTo });
+  const N = 30;
+  for (let i = 0; i < N; i++) {
+    const s = await submit(ctx, jobId, acct.provA, `junk-${i}`);
+    await tallySub(ctx, s, OUT.FLAKY); // Inconclusive: terminal at once
+  }
+  const good = await submit(ctx, jobId, acct.provB, "good");
+  await tallySub(ctx, good, OUT.PASS);
+  await node.increaseTime(W.challenge);
+  const claimGas = () => node.publicClient.estimateGas({
+    account: acct.provB, to: ctx.escrow,
+    data: encodeFunctionData({ abi: A.escrow.abi, functionName: "claim", args: [good.subId, good.key] }),
+  });
+  const before = await claimGas();
+  // Resumable, permissionless, bounded steps.
+  await E(ctx, acct.stranger, "advanceScan", [jobId, 10n]);
+  assert.equal((await job(ctx, jobId)).scan, 10);
+  await E(ctx, acct.stranger, "advanceScan", [jobId, 1000n]);
+  const jv = await job(ctx, jobId);
+  assert.equal(jv.scan, N, "stops at the first live submission");
+  assert.ok(jv.scanAt > 0n, "scanAt folds the terminal times");
+  await E(ctx, acct.stranger, "advanceScan", [jobId, 1000n]); // a no-op now
+  assert.equal((await job(ctx, jobId)).scan, N);
+  const after = await claimGas();
+  assert.ok(before - after > BigInt(N) * 2000n, `claim walk cost moved into advanceScan (${before} -> ${after})`);
+  await E(ctx, acct.provB, "claim", [good.subId, good.key]);
+  await assertOwed(ctx, { provB: R + CB });
+  await conserve(ctx, "scan");
+});
+
+test("R-escrow-appeal: restitution equals the appeal fees actually lost, the rest is burned only for PASS<->FAIL overturns, and the appeal quorum is 3 of 5", async () => {
+  // Regressions for escrow-funds-r2-2 (cap = fees paid, not 5*fee),
+  // game-theory-r2-03 (full-lock burn when the overturn is provable) and
+  // game-theory-r2-04 (3-of-5 appeal quorum).
+  const ctx = await fresh();
+  assert.equal(await r(ctx.escrow, A.escrow, "APPEAL_K"), 3);
+  const over = { controller: acct.controller, refundTo: acct.refundTo };
+  const cases = [
+    // [round-1 verdict, appeal outcome, appellant, burn]
+    [OUT.PASS, OUT.FAIL, "controller", true],
+    [OUT.PPO, OUT.FAIL, "controller", false],
+    [OUT.FAIL, OUT.PASS, "provA", true],
+    [OUT.FAIL, OUT.PPO, "provA", false],
+  ];
+  for (const [v1, v2, who, burn] of cases) {
+    const { jobId } = await openJob(ctx, over);
+    const s = await submit(ctx, jobId, acct.provA, `ap-${v1}-${v2}`);
+    await tallySub(ctx, s, v1);
+    const before = await owed(ctx, acct[who]);
+    const arc = await E(ctx, acct[who], "appeal", [s.subId]);
+    const r2 = events(arc, "Appealed")[0].args.roundId;
+    const m2 = await mround(ctx, r2);
+    assert.equal(m2[2], 3, "appeal k");
+    assert.equal(m2[3], (R + 2n) / 3n, "appeal lockPerSeat = ceil(reward/3)");
+    // 4 of 5 agree, the fifth seat refunds one fee to the appellant.
+    await setResult(ctx, r2, v2, [acct.v1, acct.v2, acct.v3, acct.stranger], [acct.alt]);
+    const tr = await E(ctx, acct.stranger, "tallyAppeal", [s.subId]);
+    assert.equal(events(tr, "AppealTallied")[0].args.overturned, true);
+    const m1 = await mround(ctx, s.roundId);
+    assert.equal(m1[18], 4n * F, "restitution cap = fees credited to the appeal majority");
+    assert.equal(await r(ctx.panel, A.panel, "slashBurn", [s.roundId]), burn);
+    // Appellant: paid 5F + AB, got 1F refund + AB back, plus at most 4F restitution: never ahead.
+    assert.equal(await owed(ctx, acct[who]) - before, F + AB, "bond and the unused seat back");
+    await conserve(ctx, `appeal ${v1}->${v2}`);
+  }
+  // A 3-of-5 appeal majority overturns.
+  const { jobId } = await openJob(ctx, over);
+  const s = await submit(ctx, jobId, acct.provB, "three");
+  await tallySub(ctx, s, OUT.PASS);
+  const arc = await E(ctx, acct.controller, "appeal", [s.subId]);
+  const r2 = events(arc, "Appealed")[0].args.roundId;
+  await setResult(ctx, r2, OUT.FAIL, [acct.v1, acct.v2, acct.v3], [acct.alt, acct.stranger]);
+  const tr = await E(ctx, acct.stranger, "tallyAppeal", [s.subId]);
+  assert.equal(events(tr, "AppealTallied")[0].args.overturned, true);
+  assert.equal((await mround(ctx, s.roundId))[18], 3n * F);
+  await conserve(ctx, "3 of 5");
+});
+
+test("R-escrow-hidden-end: after a hidden-test FAIL, expiry and cancel hold the testsBond until the buyer reveals, else it is forfeited", async () => {
+  // Regression for game-theory-r2-05.
+  const ctx = await fresh();
+  const salt = keccak256(toHex("salt"));
+  const bundle = keccak256(toHex("bundle sha256"));
+  const hidden = keccak256(encodeAbiParameters([{ type: "bytes32" }, { type: "bytes32" }], [salt, bundle]));
+  const over = { testsBond: TB, hiddenTestsHash: hidden, refundTo: acct.refundTo };
+  const failOne = async (jobId, prov, seed) => {
+    const s = await submit(ctx, jobId, prov, seed);
+    await tallySub(ctx, s, OUT.FAIL);
+    await node.increaseTime(W.challenge);
+    await E(ctx, acct.stranger, "finalizeFail", [s.subId]);
+    return s;
+  };
+  const expire = async (jobId) => {
+    const { deadline } = await job(ctx, jobId);
+    const now = await node.now();
+    if (now <= deadline) await node.increaseTime(Number(deadline - now) + 1);
+    return E(ctx, acct.stranger, "refundExpired", [jobId]);
+  };
+
+  // (a) Expired after a FAIL: reward back, testsBond held; reveal returns it.
+  const { jobId: j1 } = await openJob(ctx, over);
+  await failOne(j1, acct.provA, "a");
+  const ref0 = await owed(ctx, acct.refundTo);
+  await expire(j1);
+  assert.equal(await owed(ctx, acct.refundTo) - ref0, R, "only the reward is refunded");
+  assert.equal((await job(ctx, j1)).testsSettled, false);
+  await conserve(ctx, "expired held");
+  await assert.rejects(E(ctx, acct.stranger, "forfeitTestsBond", [j1]), /TooEarly/);
+  await E(ctx, acct.buyer, "revealHiddenTests", [j1, salt, bundle, "bafkreibundle"]);
+  assert.equal(await owed(ctx, acct.refundTo) - ref0, R + TB);
+  await conserve(ctx, "expired revealed");
+
+  // (b) Cancelled after a FAIL, never revealed: forfeited to the failed provider.
+  const { jobId: j2 } = await openJob(ctx, over);
+  await E(ctx, acct.buyer, "requestCancel", [j2]);
+  const f = await failOne(j2, acct.provB, "b");
+  await node.increaseTime(2 * DAY);
+  const pB = await owed(ctx, acct.provB);
+  await E(ctx, acct.stranger, "finalizeCancel", [j2]);
+  await conserve(ctx, "cancel held");
+  await node.increaseTime(3 * DAY + 1);
+  await assert.rejects(E(ctx, acct.buyer, "revealHiddenTests", [j2, salt, bundle, "x"]), /TooLate/);
+  await E(ctx, acct.stranger, "forfeitTestsBond", [j2]);
+  assert.equal(await owed(ctx, acct.provB) - pB, TB, `testsBond to the provider of sub ${f.subId}`);
+  const bs = await r(ctx.ledger, A.ledger, "buyer", [pad(acct.buyer.toLowerCase())]);
+  assert.equal(bs.testsUnrevealed, 1n);
+  await conserve(ctx, "cancel forfeited");
+
+  // (c) Expired with no failed submission: everything back at once.
+  const { jobId: j3 } = await openJob(ctx, over);
+  const ref3 = await owed(ctx, acct.refundTo);
+  await expire(j3);
+  assert.equal(await owed(ctx, acct.refundTo) - ref3, R + TB);
+  await assert.rejects(E(ctx, acct.stranger, "forfeitTestsBond", [j3]), /BadStatus/);
+  await conserve(ctx, "expired clean");
+  await drainAll(ctx);
+  await assertDrained(node.publicClient, { holder: ctx.escrow, asset: ctx.asset });
+});
+
+test("R-dapp-claimwindow-sdk: sdk claimWindow matches the escrow's head and max(claimDeadline, scanAt + claim) window", async () => {
+  // Regression for dapp-decentral-r2-01 (workers used sub.claimDeadline).
+  const { claimWindow } = await import("../sdk/contracts.mjs");
+  const ctx = await fresh();
+  const esc = { address: ctx.escrow, abi: A.escrow.abi };
+  const win = (id) => claimWindow(node.publicClient, esc, id);
+  const { jobId } = await openJob(ctx, { refundTo: acct.refundTo });
+  const s1 = await submit(ctx, jobId, acct.provA);
+  const s2 = await submit(ctx, jobId, acct.provB);
+  await tallySub(ctx, s1, OUT.FAIL);
+  await tallySub(ctx, s2, OUT.PASS);
+  await node.increaseTime(W.challenge - 5);
+  const arc = await E(ctx, acct.provA, "appeal", [s1.subId]);
+  const r2 = events(arc, "Appealed")[0].args.roundId;
+  await node.increaseTime(W.claim + 60);
+  let w2 = await win(s2.subId);
+  assert.equal(w2.isHead, false, "s1 is still live");
+  assert.equal(w2.head, s1.subId);
+  await setResult(ctx, r2, OUT.FAIL, [acct.v1, acct.v2, acct.v3], [acct.alt, acct.stranger]);
+  const rc = await E(ctx, acct.stranger, "tallyAppeal", [s1.subId]);
+  const t = (await node.publicClient.getBlock({ blockNumber: rc.blockNumber })).timestamp;
+  w2 = await win(s2.subId);
+  const sv = await sub(ctx, s2.subId);
+  assert.equal(w2.isHead, true);
+  assert.equal(w2.behind, 1);
+  assert.equal(w2.claimBy, t + BigInt(W.claim));
+  assert.ok(w2.claimBy > sv.claimDeadline, "the window outlives the stale claimDeadline");
+  // The chain agrees: too early to lapse, claimable until claimBy.
+  await assert.rejects(E(ctx, acct.stranger, "reopenUnclaimed", [s2.subId]), /TooEarly/);
+  await E(ctx, acct.provB, "claim", [s2.subId, s2.key]);
+  await conserve(ctx, "sdk claimWindow");
 });

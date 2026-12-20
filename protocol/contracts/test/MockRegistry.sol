@@ -56,6 +56,10 @@ contract MockRegistry is IBondRegistry {
         return m[a].stake - m[a].locked;
     }
 
+    function lockableStake(address a) external view returns (uint256) {
+        return this.freeStake(a);
+    }
+
     function isVerifier(address a) external view returns (bool) {
         return m[a].verifier;
     }

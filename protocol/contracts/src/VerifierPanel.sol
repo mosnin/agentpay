@@ -307,11 +307,18 @@ contract VerifierPanel is IVerifierPanel {
     }
 
     /// @notice An overturned majority pays at most `cap` in total to `to`,
-    /// split evenly over its quorum seats; every other lock of the round is
-    /// unlocked. Marks the round released. The escrow passes the appellant's
-    /// appeal fees as the cap, so an overturn can never pay an appellant more
-    /// than it spent (see README Deviations, "Overturn restitution").
-    function slashMajority(uint256 roundId, address to, uint256 cap) external onlyEscrow nonReentrant {
+    /// split evenly over its quorum seats. With burnRest the rest of each
+    /// quorum seat's lock is slashed to SLASH_SINK, otherwise it is unlocked.
+    /// Every other lock of the round is unlocked. Marks the round released.
+    /// The escrow passes the appeal fees the appellant lost as the cap, so an
+    /// overturn never pays an appellant more than it spent, and sets burnRest
+    /// only when the appellant could not have caused the overturn (README
+    /// Deviations, "Overturn restitution", and Review fixes round 2).
+    function slashMajority(uint256 roundId, address to, uint256 cap, bool burnRest)
+        external
+        onlyEscrow
+        nonReentrant
+    {
         Round storage r = _round(roundId);
         if (r.status != PassTypes.ROUND_RESOLVED) revert WrongStatus();
         if (to == address(0)) revert BadParams();
@@ -331,10 +338,14 @@ contract VerifierPanel is IVerifierPanel {
             if (v.majority) {
                 cut = per < seat ? per : seat;
                 if (cut != 0) registry.slashLocked(mem[i], cut, to);
+                total += cut;
+                if (burnRest && seat > cut) {
+                    registry.slashLocked(mem[i], seat - cut, SLASH_SINK);
+                    cut = seat;
+                }
                 ledger.recordVerifier(mem[i], roundId, PassTypes.VREP_OVERTURNED);
             }
             if (seat > cut) registry.unlock(mem[i], seat - cut);
-            total += cut;
         }
         emit MajoritySlashed(roundId, to, total);
     }
@@ -376,9 +387,11 @@ contract VerifierPanel is IVerifierPanel {
             picked[i] = a;
             r.members.push(a);
             r.memberOps.push(ops[idx[i]]);
-            // A member whose free stake shrank since the snapshot locks what
-            // it still has; its seat is kept so the draw cannot be re-rolled.
-            uint256 f = registry.freeStake(a);
+            // Unbonding stake is still lockable, so unbonding after the
+            // snapshot cannot shrink a seat lock. A member whose stake was
+            // locked by another round's draw since the snapshot locks what it
+            // still has; its seat is kept so the draw cannot be re-rolled.
+            uint256 f = registry.lockableStake(a);
             uint128 l = f < seat ? uint128(f) : seat;
             Vote storage v = votes[roundId][a];
             v.member = true;

@@ -672,7 +672,7 @@ test("V8 slashMajority moves at most `cap` from the majority's locks to `to` and
   const { id } = await openRound(ctx);
   const info = await drawRound(ctx, id);
   const [x, y, z] = info.members;
-  await expectRevert(STRANGER(), ctx.escrow, "slashMajority", [id, acct[15], LOCK], "WrongStatus");
+  await expectRevert(STRANGER(), ctx.escrow, "slashMajority", [id, acct[15], LOCK, false], "WrongStatus");
   await vote(ctx, id, { [x]: PASS, [y]: PASS, [z]: FAIL });
   await send(STRANGER(), ctx.escrow, "resolve", [id]);
   const before = Object.fromEntries(await Promise.all(info.members.map(async (m) => [m, await memberState(ctx, m)])));
@@ -680,7 +680,7 @@ test("V8 slashMajority moves at most `cap` from the majority's locks to `to` and
   // Regression (escrow-funds-r1-1, game-theory-r1-01/02): the total paid is
   // capped (the escrow passes the appeal fees), split over the quorum seats.
   const cap = LOCK / 2n;
-  await send(STRANGER(), ctx.escrow, "slashMajority", [id, to, cap]);
+  await send(STRANGER(), ctx.escrow, "slashMajority", [id, to, cap, false]);
   for (const m of [x, y]) {
     const s = await memberState(ctx, m);
     assert.equal(s.stake, before[m].stake - cap / 2n, "each quorum seat pays cap / seats");
@@ -691,7 +691,7 @@ test("V8 slashMajority moves at most `cap` from the majority's locks to `to` and
   assert.equal(await read(ctx.registry, "owed", [to]), cap);
   assert.equal((await roundInfo(ctx, id)).status, ST_RELEASED);
   assert.equal(await read(ctx.panel, "lockedInRound", [id]), 0n);
-  await expectRevert(STRANGER(), ctx.escrow, "slashMajority", [id, to, cap], "WrongStatus");
+  await expectRevert(STRANGER(), ctx.escrow, "slashMajority", [id, to, cap, false], "WrongStatus");
   await send(STRANGER(), ctx.escrow, "release", [id]); // no-op after slashing
   await checkRegistry(ctx, "V8");
   const bal = await pc.getBalance({ address: to });
@@ -705,7 +705,7 @@ test("V8 slashMajority moves at most `cap` from the majority's locks to `to` and
   const i2 = await drawRound(ctx, r2);
   await vote(ctx, r2, { [i2.members[0]]: FAIL, [i2.members[1]]: FAIL, [i2.members[2]]: FAIL });
   await send(STRANGER(), ctx.escrow, "resolve", [r2]);
-  await send(STRANGER(), ctx.escrow, "slashMajority", [r2, to, 100n * LOCK]);
+  await send(STRANGER(), ctx.escrow, "slashMajority", [r2, to, 100n * LOCK, false]);
   assert.equal(await read(ctx.registry, "owed", [to]), 3n * LOCK);
   await checkRegistry(ctx, "V8 large cap");
 });
@@ -760,7 +760,7 @@ test("V10 access control: lock, unlock, slash only from the panel; openRound, re
   await expectRevert(STRANGER(), ctx.panel, "openRound", [1n, 3, 2, LOCK, PAYER(), [], 0n, COMMIT_W, REVEAL_W, 0], "NotEscrow");
   const { id } = await openRound(ctx);
   for (const fn of ["resolve", "release"]) await expectRevert(STRANGER(), ctx.panel, fn, [id], "NotEscrow");
-  await expectRevert(STRANGER(), ctx.panel, "slashMajority", [id, STRANGER(), 1n], "NotEscrow");
+  await expectRevert(STRANGER(), ctx.panel, "slashMajority", [id, STRANGER(), 1n, false], "NotEscrow");
   // Bad round parameters from the escrow.
   await expectRevert(STRANGER(), ctx.escrow, "openRound", [1n, 3, 1, LOCK, PAYER(), [], 0n, COMMIT_W, REVEAL_W, 0], "BadParams");
   await expectRevert(STRANGER(), ctx.escrow, "openRound", [1n, 3, 4, LOCK, PAYER(), [], 0n, COMMIT_W, REVEAL_W, 0], "BadParams");
@@ -845,7 +845,7 @@ test("V12 registry conservation (ETH and ERC-20, fee-on-transfer rejected, all z
   await vote(ctx, id, { [info.members[0]]: PASS, [info.members[1]]: PASS, [info.members[2]]: null });
   await send(STRANGER(), ctx.escrow, "resolve", [id]);
   await checkRegistry(ctx, "V12 resolved");
-  await send(STRANGER(), ctx.escrow, "slashMajority", [id, acct[15], 2n * LOCK]);
+  await send(STRANGER(), ctx.escrow, "slashMajority", [id, acct[15], 2n * LOCK, false]);
   await checkRegistry(ctx, "V12 slashed");
   await send(acct[15], ctx.registry, "withdraw", [acct[15]]);
   assert.equal(await read(token, "balanceOf", [acct[15]]), 2n * LOCK);
@@ -1053,4 +1053,68 @@ test("R-panel-reserve: a round with reserve needs n + max(minPool, reserve) elig
   await registerVerifier(ctx, acct[8], parseEther("10"));
   const c = (await openRound(ctx, { reserve: 5, subRef: 3n })).id;
   assert.equal((await drawRound(ctx, c)).status, ST_VOTING, "8 eligible operators draw");
+});
+
+test("R-panel-unbond: a drawn member that unbonds after the seed is public still has its full seat locked, and an overturn reaches it", async () => {
+  // Regression for panel-registry-r2-1 and game-theory-r2-01: unbonding
+  // stake stays lockable until withdrawn, so requestUnbond between the
+  // snapshot and draw() cannot leave a member seated with a zero lock.
+  const ctx = await deployStack();
+  const vs = acct.slice(1, 9);
+  for (const v of vs) await registerVerifier(ctx, v, parseEther("10"));
+  const lock = parseEther("1");
+  const { id } = await openRound(ctx, { lock });
+  await node.mine(2); // anchor mined: the committee can be predicted
+  const seed = await pc.readContract({ address: ctx.panel.address, abi: ctx.panel.abi, functionName: "seedOf", args: [id], blockTag: "pending" });
+  const [predicted] = await read(ctx.panel, "previewDraw", [id, seed]);
+  const [a, b] = predicted;
+  // Two predicted members move all their free stake into unbonding first.
+  for (const m of [a, b]) await send(m, ctx.registry, "requestUnbond", [await read(ctx.registry, "freeStake", [m])]);
+  const info = await drawRound(ctx, id);
+  assert.deepEqual(info.members, predicted);
+  for (const m of info.members) {
+    const [, , , , , seat] = await read(ctx.panel, "vote", [id, m]);
+    assert.equal(seat, lock, `${m} has a full seat lock`);
+    assert.equal((await memberState(ctx, m)).locked, lock);
+  }
+  // The unbonded members only got back what was not locked.
+  for (const m of [a, b]) assert.equal((await memberState(ctx, m)).unbonding, parseEther("9"));
+  await checkRegistry(ctx, "R-panel-unbond after draw");
+  await vote(ctx, id, { [a]: PASS, [b]: PASS, [info.members[2]]: FAIL });
+  await send(STRANGER(), ctx.escrow, "resolve", [id]);
+  const to = acct[15];
+  await send(STRANGER(), ctx.escrow, "slashMajority", [id, to, parseEther("0.2"), false]);
+  assert.equal(await read(ctx.registry, "owed", [to]), parseEther("0.2"), "restitution reached the unbonded members");
+  await checkRegistry(ctx, "R-panel-unbond end");
+  // After the delay they withdraw only what was never locked.
+  await node.increaseTime(7 * DAY + 1);
+  await send(a, ctx.registry, "withdrawUnbonded", []);
+  assert.equal((await memberState(ctx, a)).unbonding, 0n);
+  await checkRegistry(ctx, "R-panel-unbond withdrawn");
+});
+
+test("R-panel-burn: slashMajority with burnRest pays at most cap to `to` and burns the rest of each majority lock to the sink", async () => {
+  // Regression for game-theory-r2-03: an overturn the appellant could not
+  // have caused takes the whole lock of each wrong majority member.
+  const ctx = await deployStack();
+  for (const v of acct.slice(1, 7)) await registerVerifier(ctx, v, parseEther("10"));
+  const { id } = await openRound(ctx);
+  const info = await drawRound(ctx, id);
+  const [x, y, z] = info.members;
+  await vote(ctx, id, { [x]: PASS, [y]: PASS, [z]: FAIL });
+  await send(STRANGER(), ctx.escrow, "resolve", [id]);
+  const before = Object.fromEntries(await Promise.all(info.members.map(async (m) => [m, await memberState(ctx, m)])));
+  const sinkBefore = await read(ctx.registry, "owed", [SINK]);
+  const to = acct[15];
+  const cap = LOCK / 2n;
+  await send(STRANGER(), ctx.escrow, "slashMajority", [id, to, cap, true]);
+  for (const m of [x, y]) {
+    const s = await memberState(ctx, m);
+    assert.equal(s.stake, before[m].stake - LOCK, "the whole lock is taken");
+    assert.equal(s.locked, 0n);
+  }
+  assert.equal((await memberState(ctx, z)).stake, before[z].stake, "minority untouched");
+  assert.equal(await read(ctx.registry, "owed", [to]), cap, "the appellant gets only the cap");
+  assert.equal(await read(ctx.registry, "owed", [SINK]), sinkBefore + 2n * LOCK - cap, "the rest is burned");
+  await checkRegistry(ctx, "R-panel-burn");
 });

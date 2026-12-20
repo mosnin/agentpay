@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import { useApp } from "../app.jsx";
 import { href } from "../router.mjs";
-import { displayStatus, jobActions, OUTCOME_LABEL, rolesOf, roundsOfJob, ZERO_HASH } from "../lib/chain.mjs";
+import { claimWindows, displayStatus, jobActions, OUTCOME_LABEL, rolesOf, roundsOfJob, ZERO_HASH } from "../lib/chain.mjs";
 import { fmtAmount, fmtTime, short } from "../lib/format.mjs";
 import { download, gatewayGet } from "../lib/ipfs.mjs";
 import { checkTermsMatchJob, parseTermsBytes } from "../../../sdk/terms.mjs";
@@ -122,6 +122,7 @@ export function Job({ id }) {
   const actions = jobActions(state, id, { account, now, blockNumber: data.head?.number ?? 0, drawTimeout });
   const roles = [...rolesOf(state, id, account)];
   const rounds = roundsOfJob(state, id);
+  const claimBy = claimWindows(state, id);
 
   async function onLocal(a) {
     const sub = state.subs[a.subId];
@@ -155,7 +156,7 @@ export function Job({ id }) {
             <span className="label">Windows (commit, reveal, challenge, claim)</span>
             <span className="tabular-nums">{job.windows.commit}s, {job.windows.reveal}s, {job.windows.challenge}s, {job.windows.claim}s</span>
           </div>
-          <div><span className="label">Hidden tests</span>{job.hiddenTestsHash !== ZERO_HASH ? <Hash value={job.hiddenTestsHash} /> : "none"}</div>
+          <div><span className="label">Hidden tests</span>{job.hiddenTestsHash !== ZERO_HASH ? <><Hash value={job.hiddenTestsHash} /> <span className="text-xs text-muted-foreground">(UNAUDITED v1: they run in the patch's process; a hostile patch can forge results)</span></> : "none"}</div>
           {job.cancelAt ? <div><span className="label">Cancel requested</span><DeadlineBadge at={job.cancelAt} now={now} label="cooldown ends" /></div> : null}
         </CardContent>
       </Card>
@@ -177,7 +178,7 @@ export function Job({ id }) {
                       {s.challengeEnd && (s.status === "Passed" || s.status === "Failed") && !s.round2 ? (
                         <DeadlineBadge at={s.challengeEnd} now={now} label={s.status === "Failed" ? "appeal window" : "challenge window"} />
                       ) : null}
-                      {s.status === "Passed" ? <DeadlineBadge at={s.claimDeadline} now={now} label="claim by" /> : null}
+                      {s.status === "Passed" ? <DeadlineBadge at={claimBy[s.subId]?.claimBy ?? s.claimDeadline} now={now} label="claim by" /> : null}
                     </div>
                     <div className="flex flex-wrap gap-2 text-xs text-muted-foreground">
                       patch <Hash value={s.patchCID} /> keyCommit <Hash value={s.keyCommit} />

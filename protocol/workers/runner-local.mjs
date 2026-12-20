@@ -41,10 +41,17 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { hiddenTestsCommit } from "../sdk/terms.mjs";
 import { VERDICT, VERDICT_NAME } from "../sdk/verdict.mjs";
 import { firstMatch, normalizePath } from "./lib/glob.mjs";
 import { decodeBundle } from "./lib/hidden.mjs";
+
+/** Preload that freezes node:assert and node:test in every test command. */
+export const TEST_GUARD = fileURLToPath(new URL("./lib/test-guard.mjs", import.meta.url));
+
+/** Thrown when the caller's deadline (the round's commit end) is reached. */
+class DeadlineError extends Error {}
 
 export const RUNNER_LABEL = "runner-local (TEST ONLY: no network isolation, no sandbox)";
 const OUTPUT_CAP = 1 << 20;
@@ -258,8 +265,22 @@ function fail(reason, detail, extra = {}) {
  * Shared implementation; runner-docker passes its own `exec`.
  * @param {(argv: string[], o: { cwd: string, env: Record<string,string>, timeoutMs: number, phase: string }) => Promise<any>} exec
  */
-export async function runWith(exec, opts) {
+export async function runWith(exec0, opts) {
   const { terms, patch = null, hiddenBundle = null, log = () => {}, keepTmp = false, label = RUNNER_LABEL } = opts;
+  // Optional deadline (ms since the epoch, e.g. the round's commit end minus
+  // a margin): no command runs past it, and reaching it ends the run as
+  // FLAKY (reason "deadline") so the caller can still commit a vote.
+  const deadline = opts.deadline === undefined || opts.deadline === null ? Infinity : Number(opts.deadline);
+  const exec = async (argv, o) => {
+    const left = deadline - Date.now();
+    if (left <= 0) throw new DeadlineError("deadline");
+    const capped = left < o.timeoutMs;
+    const r = await exec0(argv, { ...o, timeoutMs: Math.min(o.timeoutMs, left) });
+    if (r.timedOut && capped) throw new DeadlineError("deadline");
+    return r;
+  };
+  // Test commands get the assert/test freeze preloaded.
+  const guarded = (extra) => strippedEnv(home, { ...extra, NODE_OPTIONS: `--import=${JSON.stringify(TEST_GUARD)}` });
   const src = opts.repoDir ? path.resolve(opts.repoDir) : opts.repoUrl ?? terms.repo.url;
   const commit = opts.commit ?? terms.repo.commit;
   const baseline = patch === null || patch === undefined;
@@ -360,8 +381,8 @@ export async function runWith(exec, opts) {
     const runResults = [];
     const runPass = [];
     for (let i = 0; i < runs; i++) {
-      const env = strippedEnv(home, { PASSPAY_RUN_INDEX: i });
-      const t = await exec(terms.test.argv, { cwd: work, env, timeoutMs, phase: `run ${i}` });
+      const env = guarded({ PASSPAY_RUN_INDEX: i });
+      const t = await exec(terms.test.argv, { cwd: work, env, timeoutMs, phase: `run ${i}`, guardFile: TEST_GUARD });
       logs.push(`## run ${i}: exit=${t.code}${t.timedOut ? " TIMEOUT" : ""}${t.error ? ` error=${t.error}` : ""}`, t.stdout, t.stderr);
       const tap = parseTap(t.stdout);
       const anyTap = Object.keys(tap).length > 0;
@@ -375,28 +396,26 @@ export async function runWith(exec, opts) {
       runPass.push(required.every((id) => statuses[id] === "pass"));
     }
 
-    // Hidden runs: a fresh patched checkout, setup first, then the hidden
-    // files written symlink-safely and re-checked around every run.
+    // Hidden runs: a fresh patched checkout. The hidden files are written
+    // symlink-safely BEFORE any patched code runs in that tree (setup comes
+    // after), and are re-checked around every run (offchain-r2-02).
     if (hidden) {
       const htree = path.join(tmp, "hidden-repo");
       const hco = await checkout(htree);
       if (hco) return finish(hco);
       r = await git(["apply"], htree, patch);
       if (r.code !== 0) return finish(fail("apply_failed", r.stderr.trim()));
-      const hsf = await runSetup(htree, "hidden-tree ");
-      if (hsf) return finish(hsf);
       const wrote = writeHiddenFiles(htree, hidden.files);
       if (!wrote.ok) {
-        // Blame the repository when the blocking path exists at the commit
-        // (a buyer error: the bundle counts as mismatched); otherwise the
-        // patch (or code it ran) created it, which is a FAIL.
-        const inRepo = (await git(["cat-file", "-e", `${commit}:${wrote.conflict}`], work)).code === 0;
+        const inRepo = await blockedByRepo(git, htree, commit, wrote.conflict);
         logs.push(`# hidden path conflict at ${wrote.conflict} (${inRepo ? "in the repository" : "created by the patch"})`);
         if (!inRepo) return finish(fail("hidden_path_conflict", `${wrote.conflict} was created by the patch`));
         hiddenState = "mismatch";
         hidden = null;
       }
       if (hidden) {
+        const hsf = await runSetup(htree, "hidden-tree ");
+        if (hsf) return finish(hsf);
         // Read-only copies for sandboxed runners to bind-mount over the tree.
         const roDir = path.join(tmp, "hidden-ro");
         fs.mkdirSync(roDir);
@@ -404,10 +423,10 @@ export async function runWith(exec, opts) {
         const roFiles = Object.keys(hidden.files).map((p) => ({ host: path.join(roDir, p), rel: p }));
         const hiddenTests = Object.keys(hidden.files);
         for (let i = 0; i < runs; i++) {
-          const env = strippedEnv(home, { PASSPAY_RUN_INDEX: i });
+          const env = guarded({ PASSPAY_RUN_INDEX: i });
           const bad = checkHiddenFiles(htree, hidden.files);
           if (bad) return finish(fail("hidden_tampered", `${bad} changed before hidden run ${i}`));
-          const h = await exec(hidden.argv, { cwd: htree, env, timeoutMs, phase: `hidden ${i}`, roFiles });
+          const h = await exec(hidden.argv, { cwd: htree, env, timeoutMs, phase: `hidden ${i}`, roFiles, guardFile: TEST_GUARD });
           const after = checkHiddenFiles(htree, hidden.files);
           if (after) return finish(fail("hidden_tampered", `${after} changed during hidden run ${i}`));
           const htap = parseTap(h.stdout);
@@ -445,7 +464,32 @@ export async function runWith(exec, opts) {
     } else verdict = VERDICT.PASS;
     return finish({ verdict, reason, runs: runResults, hidden: hiddenState });
   } catch (e) {
+    if (e instanceof DeadlineError) {
+      logs.push("# deadline reached before the runs finished");
+      return finish({ verdict: VERDICT.FLAKY, reason: "deadline", runs: [] });
+    }
     return finish(fail("runner_error", e.message));
+  }
+}
+
+/**
+ * True when a hidden-file conflict at `p` is the repository's own doing (the
+ * buyer's bundle collides with the commit): the blocking path is a file,
+ * symlink or submodule at the commit, or a directory at the commit that is
+ * still a real directory on disk. A directory at the commit that is no longer
+ * a real directory, or a path absent from the commit, was made by the patch.
+ */
+async function blockedByRepo(git, dir, commit, p) {
+  const t = await git(["cat-file", "-t", `${commit}:${p}`], dir);
+  if (t.code !== 0) return false;
+  const type = t.stdout.trim();
+  if (type === "blob" || type === "commit") return true;
+  if (type !== "tree") return false;
+  try {
+    const st = fs.lstatSync(path.join(dir, p));
+    return st.isDirectory() && !st.isSymbolicLink();
+  } catch {
+    return false;
   }
 }
 

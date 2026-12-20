@@ -131,9 +131,12 @@ contract MockPanel is IVerifierPanel {
         emit MockReleased(roundId);
     }
 
-    function slashMajority(uint256 roundId, address to, uint256 cap) external onlyEscrow {
+    mapping(uint256 => bool) public slashBurn;
+
+    function slashMajority(uint256 roundId, address to, uint256 cap, bool burnRest) external onlyEscrow {
         rounds[roundId].slashedTo = to;
         rounds[roundId].slashCap = cap;
+        slashBurn[roundId] = burnRest;
         rounds[roundId].slashCalls += 1;
         emit MockSlashedMajority(roundId, to);
     }

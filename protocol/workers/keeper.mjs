@@ -14,17 +14,19 @@
 //   escrow tallyBaseline(j)   Baseline, baseline round NoPool or Voting past revealEnd
 //          refundExpired(j)   Open, now >= deadline, liveSubs == 0
 //          finalizeCancel(j)  Open, cancelAt != 0, now >= cancelAt, liveSubs == 0
-//          forfeitTestsBond(j) Completed, hidden tests committed, unsettled, now > completedAt + window
+//          forfeitTestsBond(j) Completed, Cancelled or Expired, hidden tests unsettled, now > completedAt + window
 //          tally(s)           Drawing, round 1 NoPool or Voting past revealEnd
 //          tallyAppeal(s)     Appealed, round 2 NoPool or Voting past revealEnd
 //          finalizeFail(s)    Failed, now >= challengeEnd
-//          reopenUnclaimed(s) Passed, and (job not Open, or now > claimDeadline)
+//          reopenUnclaimed(s) Passed, and (job not Open, or the head of the claim queue with
+//                             now > max(claimDeadline, scanAt + claim window); sdk claimWindow)
+//          advanceScan(j, n)  a Passed submission waits behind more than SCAN_STEP terminal ones
 //
 // CLI: node protocol/workers/keeper.mjs --network <json> --key-env KEEPER_KEY [--interval-ms 2000] [--once]
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { LogFollower, loop } from "./lib/wake.mjs";
-import { drawArgsFromEvents } from "../sdk/contracts.mjs";
+import { claimWindow, drawArgsFromEvents } from "../sdk/contracts.mjs";
 import { createSender } from "./lib/tx.mjs";
 import {
   accountFromKeyEnv, assertLocalChain, chainNow, contractHandles, loadAbis, loadNetwork, makeClients, makeLogger,
@@ -39,8 +41,11 @@ export const ROUND = Object.freeze({ Pending: 0, Voting: 1, Resolved: 2, NoPool:
 const BLOCKHASH_WINDOW = 256n;
 
 /** Escrow and panel functions the keeper may call (its tx policy). */
+/** Terminal submissions advanceScan passes per call when the scan is behind. */
+export const SCAN_STEP = 256;
+
 export const KEEPER_FUNCTIONS = Object.freeze({
-  escrow: ["tallyBaseline", "refundExpired", "finalizeCancel", "forfeitTestsBond", "tally", "tallyAppeal", "finalizeFail", "reopenUnclaimed"],
+  escrow: ["tallyBaseline", "refundExpired", "finalizeCancel", "forfeitTestsBond", "tally", "tallyAppeal", "finalizeFail", "reopenUnclaimed", "advanceScan"],
   panel: ["draw", "reanchor", "abandon"],
 });
 
@@ -130,7 +135,9 @@ export async function keeperPass({ publicClient: pc, sender, c, events, state, l
       if (Number(j.liveSubs) === 0 && now >= BigInt(j.deadline)) await call("escrow", "refundExpired", [id], "(deadline passed)");
       else if (Number(j.liveSubs) === 0 && BigInt(j.cancelAt) !== 0n && now >= BigInt(j.cancelAt))
         await call("escrow", "finalizeCancel", [id], "(cancel cooldown over)");
-    } else if (st === JOB.Completed) {
+    } else if (st === JOB.Completed || st === JOB.Cancelled || st === JOB.Expired) {
+      // Cancelled and Expired jobs with a failed submission also wait for
+      // the hidden tests to be revealed (game-theory-r2-05).
       const hidden = BigInt(j.hiddenTestsHash) !== 0n;
       if (!hidden || j.testsSettled) state.doneJobs.add(key);
       else if (now > BigInt(j.completedAt) + state.consts.hiddenWindow)
@@ -156,8 +163,14 @@ export async function keeperPass({ publicClient: pc, sender, c, events, state, l
       if (now >= BigInt(s.challengeEnd)) await call("escrow", "finalizeFail", [id], "(appeal window over)");
     } else if (st === SUB.Passed) {
       const j = await read(pc, c.escrow, "job", [s.jobId]);
-      if (Number(j.status) !== JOB.Open || now > BigInt(s.claimDeadline))
-        await call("escrow", "reopenUnclaimed", [id], "(claim window over or job closed)");
+      if (Number(j.status) !== JOB.Open) await call("escrow", "reopenUnclaimed", [id], "(job closed)");
+      else {
+        // The escrow's window: only the head lapses, after
+        // max(claimDeadline, scanAt + claim window) (dapp-decentral-r2-01).
+        const win = await claimWindow(pc, c.escrow, id);
+        if (win.behind > SCAN_STEP) await call("escrow", "advanceScan", [win.jobId, BigInt(SCAN_STEP)], "(claim scan behind)");
+        else if (win.isHead && now > win.claimBy) await call("escrow", "reopenUnclaimed", [id], "(claim window over)");
+      }
     } else if (st >= SUB.Claimed) state.doneSubs.add(key);
   }
   return sent;

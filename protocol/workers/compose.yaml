@@ -45,6 +45,11 @@ services:
       - /data/store
       - --journal
       - /data/journal/verifier
+      # No docker inside this container: runner-local, which the verifier
+      # only accepts with the explicit TEST ONLY opt-in below.
+      - --runner
+      - local
+      - --unsafe-local-runner
 
   provider:
     <<: *worker
